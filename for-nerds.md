@@ -69,6 +69,11 @@ the emulator: it ran correctly on stock Zakuro. The patch adds:
   START, down, A for the player, which is the pause menu's Restart; **F6** shows a real-time timer in
   Zakuro's corner text. None of it touches the game's memory. **F2** also cycles the layouts.
 - `portable.txt` next to the exe makes the `portable` folder, for the remaster plan's convention.
+- When RecompLauncher starts it (`RECOMPLAUNCHER_DATA` set), that folder is used the same way, ahead
+  of portable mode, as RecompLauncher's guide asks: settings, saves, the recompiled game and the
+  downloaded compiler all stay in the game's own `{data}` folder, temp files in `{data}/cache/temp`.
+  The manifest shows Zakuro's main settings (resolution, screens, filter, smoother motion, texture
+  packs, intro skip, FPS) on the game's page in the launcher, and has a mods folder button.
 
 These pieces come from the [Dream Team port](https://github.com/meandmydawgcoco-collab/dream-team-pc),
 where they were written and tested first.

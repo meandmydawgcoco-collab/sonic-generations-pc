@@ -173,10 +173,10 @@ index 301e984..6faebd6 100644
          let overlay = gui.frame(window, |ui| {
 diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
 new file mode 100644
-index 0000000..244efcf
+index 0000000..0c6b2a1
 --- /dev/null
 +++ b/crates/zakuro/src/portable.rs
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,55 @@
 +//! portable mode: a folder named `portable` next to the program gets everything Zakuro writes, settings, saves,
 +//! save states, mods, logs, the shader cache, the recompiled game, downloaded tools and temp files, instead of
 +//! the user's own folders (%APPDATA%, %LOCALAPPDATA% and %TEMP% on Windows, ~/.config, ~/.local/share,
@@ -191,8 +191,19 @@ index 0000000..244efcf
 +/// the name of the folder next to the program that turns portable mode on
 +pub const FOLDER: &str = "portable";
 +
++/// the folder RecompLauncher gives a game for everything it writes ({data}), when it started Zakuro. it wins over
++/// portable mode, as RecompLauncher's guide asks
++pub fn launcher_data() -> Option<PathBuf> {
++    let dir = PathBuf::from(std::env::var_os("RECOMPLAUNCHER_DATA").filter(|dir| !dir.is_empty())?);
++    std::fs::create_dir_all(&dir).ok()?;
++    Some(dir)
++}
++
 +/// the portable folder next to the program, when there's one. a file named portable.txt there makes the folder
 +pub fn folder() -> Option<PathBuf> {
++    if let Some(dir) = launcher_data() {
++        return Some(dir);
++    }
 +    let exe = std::env::current_exe().ok()?;
 +    let dir = exe.parent()?.join(FOLDER);
 +    if !dir.is_dir() && exe.parent()?.join("portable.txt").is_file() {
@@ -205,7 +216,8 @@ index 0000000..244efcf
 +/// and says which it is. called before any thread starts, the environment is only safe to change then
 +pub fn setup() -> Option<PathBuf> {
 +    let dir = folder()?;
-+    let temp = dir.join("temp");
++    // RecompLauncher's backups leave {data}/cache out, so temp files go there under it
++    let temp = if launcher_data().is_some() { dir.join("cache").join("temp") } else { dir.join("temp") };
 +    let _ = std::fs::create_dir_all(&temp);
 +    let (places, temps): (&[&str], &[&str]) = if cfg!(windows) {
 +        (&["APPDATA", "LOCALAPPDATA"], &["TEMP", "TMP"])

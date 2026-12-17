@@ -14,7 +14,7 @@
     "program": ["zakuro.exe"],
     "args": ["--recompile", "{input:game}"],
     "label": "Recompiling the game's code for your PC (about 15 minutes, once)",
-    "done": ["{config}/3dsrecomp/recompiled.done"],
+    "done": ["{data}/3dsrecomp/recompiled.done"],
     "options": [
       {
         "id": "zig",
@@ -29,11 +29,100 @@
     "program": ["zakuro.exe"],
     "args": ["--fullscreen", "{input:game}"]
   },
-  "saves": ["{config}/zakuro/user/savedata/0004000000062200"],
+  "config": [
+    {
+      "id": "main",
+      "format": "toml",
+      "file": [{ "path": "{data}/zakuro/settings.toml" }],
+      "new": { "resolution": "3", "layout": "\"large_top\"", "language": "\"english\"", "skip_intro_logos": "true" }
+    }
+  ],
+  "settings": [
+    {
+      "id": "resolution", "label": "Resolution", "group": "Graphics",
+      "help": "How sharp the 3D is drawn, in multiples of the 3DS's screen.",
+      "choices": [
+        { "label": "1x (3DS)", "set": { "resolution": "1" } },
+        { "label": "2x", "set": { "resolution": "2" } },
+        { "label": "3x", "set": { "resolution": "3" } },
+        { "label": "4x", "set": { "resolution": "4" } },
+        { "label": "5x (1080p)", "set": { "resolution": "5" } },
+        { "label": "6x", "set": { "resolution": "6" } },
+        { "label": "8x (4K)", "set": { "resolution": "8" } }
+      ],
+      "defaults": { "resolution": "3" }
+    },
+    {
+      "id": "layout", "label": "Screens", "group": "Graphics",
+      "help": "How the two 3DS screens are arranged. F2 changes it while playing.",
+      "choices": [
+        { "label": "Big top, small bottom", "set": { "layout": "\"large_top\"" } },
+        { "label": "Top over bottom", "set": { "layout": "\"stacked\"" } },
+        { "label": "Side by side", "set": { "layout": "\"side_by_side\"" } },
+        { "label": "Top screen only", "set": { "layout": "\"top_only\"" } }
+      ],
+      "defaults": { "layout": "\"large_top\"" }
+    },
+    {
+      "id": "shape", "label": "Top Screen Shape", "group": "Graphics",
+      "help": "Stretch the top screen to fill a wide monitor, or keep the 3DS's shape.",
+      "choices": [
+        { "label": "3DS", "set": { "top_shape": "\"console\"" } },
+        { "label": "16:9", "set": { "top_shape": "\"wide16x9\"" } },
+        { "label": "21:9", "set": { "top_shape": "\"wide21x9\"" } }
+      ],
+      "defaults": { "top_shape": "\"console\"" }
+    },
+    {
+      "id": "filter", "label": "Picture Filter", "group": "Graphics",
+      "choices": [
+        { "label": "Smooth", "set": { "filter": "\"smooth\"" } },
+        { "label": "Sharp", "set": { "filter": "\"sharp\"" } },
+        { "label": "Pixels", "set": { "filter": "\"pixels\"" } }
+      ],
+      "defaults": { "filter": "\"smooth\"" }
+    },
+    {
+      "id": "smooth", "label": "Smoother Motion", "group": "Graphics",
+      "help": "Draws a frame between two of the game's for a 60 fps feel in 30 fps scenes.",
+      "choices": [
+        { "label": "Off", "set": { "frame_interpolation": "false" } },
+        { "label": "On", "set": { "frame_interpolation": "true" } }
+      ],
+      "defaults": { "frame_interpolation": "false" }
+    },
+    {
+      "id": "packs", "label": "HD Texture Packs", "group": "Graphics",
+      "choices": [
+        { "label": "On", "set": { "texture_packs": "true" } },
+        { "label": "Off", "set": { "texture_packs": "false" } }
+      ],
+      "defaults": { "texture_packs": "true" }
+    },
+    {
+      "id": "intro", "label": "Skip Intro Logos", "group": "Game",
+      "choices": [
+        { "label": "On", "set": { "skip_intro_logos": "true" } },
+        { "label": "Off", "set": { "skip_intro_logos": "false" } }
+      ],
+      "defaults": { "skip_intro_logos": "true" }
+    },
+    {
+      "id": "fps", "label": "Show FPS", "group": "Game",
+      "choices": [
+        { "label": "Off", "set": { "show_fps": "false" } },
+        { "label": "On", "set": { "show_fps": "true" } }
+      ],
+      "defaults": { "show_fps": "false" }
+    }
+  ],
+  "saves": ["{data}/zakuro/user/savedata/0004000000062200"],
   "folders": {
-    "logs": [{ "path": "{config}/zakuro" }]
+    "logs": [{ "path": "{data}/zakuro" }],
+    "mods": [{ "path": "{data}/zakuro/mods" }]
   },
   "actions": [
-    { "id": "logs", "label": "Zakuro's folder", "help": "Settings, save states and logs.", "open": "logs" }
+    { "id": "logs", "label": "Zakuro's Folder", "help": "Settings, save states and logs.", "open": "logs" },
+    { "id": "mods", "label": "Open Mods Folder", "help": "Texture packs go in mods\\0004000000062200\\textures, file replacements in mods\\0004000000062200\\romfs.", "open": "mods" }
   ]
 }

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Sonic Generations PC (3DS)",
+  "repo": "meandmydawgcoco-collab/sonic-generations-pc",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your own decrypted dump of the European 3DS game (.cia or .3ds), title 0004000000062200. The American one should work too.",
+      "formats": [{ "type": "file", "extensions": ["cia", "3ds", "cci", "cxi"] }]
+    }
+  ],
+  "prepare": {
+    "program": ["zakuro.exe"],
+    "args": ["--recompile", "{input:game}"],
+    "label": "Recompiling the game's code for your PC (about 15 minutes, once)",
+    "done": ["{config}/3dsrecomp/0004000000062200.dll"],
+    "options": [
+      {
+        "id": "zig",
+        "label": "Download the Zig compiler if this PC has none",
+        "note": "About 50 MB, only when no C compiler (gcc or clang) is found. Zig is free and open source.",
+        "os": ["windows"],
+        "args": ["--download-compiler"]
+      }
+    ]
+  },
+  "start": {
+    "program": ["zakuro.exe"],
+    "args": ["--fullscreen", "{input:game}"]
+  },
+  "saves": ["{config}/zakuro/user/savedata/0004000000062200"],
+  "folders": {
+    "logs": [{ "path": "{config}/zakuro" }]
+  },
+  "actions": [
+    { "id": "logs", "label": "Zakuro's folder", "help": "Settings, save states and logs.", "open": "logs" }
+  ]
+}

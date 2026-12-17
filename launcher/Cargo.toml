@@ -1,0 +1,17 @@
+[package]
+name = "sonic-generations-launcher"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "One click: recompile your own Sonic Generations (3DS) once, then play it in the patched Zakuro"
+
+[[bin]]
+name = "PlaySonicGenerations"
+path = "src/main.rs"
+
+[dependencies]
+rfd = { version = "0.15", default-features = false }
+
+[profile.release]
+opt-level = "s"
+strip = true

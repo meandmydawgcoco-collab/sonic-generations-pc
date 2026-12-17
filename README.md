@@ -1,0 +1,117 @@
+# sonic-generations-pc
+
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
+**Sonic Generations** for the **Nintendo 3DS** running natively on **Windows**, using static
+recompilation. Made and tested with the European version.
+
+> ## 🎮 BRING YOUR OWN GAME
+>
+> **This repo contains no game files, and it never will.** No ROMs, no CIAs, no `code.bin`,
+> no generated code, no compiled game libraries, no textures, no music.
+>
+> You need your **own** decrypted copy of the game, dumped from **your own** 3DS with
+> [GodMode9](https://github.com/d0k3/GodMode9). Please don't ask for game files, and don't upload
+> them anywhere, including issues and pull requests.
+
+## What works
+
+- **Boots and plays at full speed.** The game's code is turned into PC code ahead of time with
+  [fearkov/3dsrecomp](https://github.com/fearkov/3dsrecomp) and runs on a lightly patched
+  [fearkov/zakuro](https://github.com/fearkov/zakuro). Almost all of it runs as PC code: in testing,
+  under 0.1% of the game's instructions were still run the slow way.
+- **Upscaling:** the launcher sets 5x the 3DS's resolution, which suits a 1080p screen.
+- **Sound and music** play.
+- **Playtested:** see [Tested](#tested) for what was played start to finish.
+
+## Download (one click)
+
+1. Get the latest zip from the
+   [Releases page](https://github.com/meandmydawgcoco-collab/sonic-generations-pc/releases) and
+   unzip it anywhere.
+2. Double-click **Play Sonic Generations.exe** and pick your **decrypted** game (`.cia`, `.3ds`,
+   `.cci` or `.cxi`). You can also drag the game onto the exe.
+3. The first time, it recompiles your game into PC code, which takes about 15 minutes. If the free
+   C compiler it needs (gcc, from MSYS2) isn't installed, it offers to install it for you. After that
+   it remembers your file, and every later click goes straight to playing.
+
+The zip has the launcher and the patched `zakuro.exe`, and nothing from the game. Both are built
+by GitHub's own machines from the code in this repo (see
+[`.github/workflows/release.yml`](.github/workflows/release.yml)).
+
+### Or with RecompLauncher
+
+The release zip carries a `recomplauncher.json`, so [RecompLauncher](https://recomplauncher.com)
+can install and update it. Its Easy Setup asks for your decrypted game, then recompiles it once (it
+can fetch the free Zig compiler if your PC has no C compiler). Play starts the game full screen.
+
+### Portable mode (keep everything next to the exe)
+
+Normally the game's data goes in your user folders on the C: drive: settings, saves and logs in
+`%APPDATA%\zakuro`, the recompiled game in `%APPDATA%\3dsrecomp`, and the shader cache and the
+recompiler's work files (about 1 GB) in `%LOCALAPPDATA%`.
+
+To keep it all in the folder you unzipped instead, make a new folder named **`portable`** next to
+`zakuro.exe` and `Play Sonic Generations.exe`, then start the game. If you played before, the
+launcher offers to move your saves, settings and recompiled game into it. If no C compiler is
+installed, it offers to download the free Zig compiler into `portable` instead of installing MSYS2.
+
+## Controls
+
+A controller works like the 3DS's buttons, so the game's own button prompts are right.
+On the keyboard:
+
+| Key | Does |
+|---|---|
+| Arrow keys | D-pad (run) |
+| X / Z | A / B |
+| S / A | X / Y |
+| Q / W | L / R |
+| Enter / Backspace | Start / Select |
+| I J K L | Circle pad |
+| Mouse | Touches the bottom screen |
+| Esc | Zakuro's menu (settings, controls, save states) |
+| F5 / F8 | Save state / load state |
+| F9 / F10 | Change how the two screens are arranged |
+| F11 | Full screen on and off |
+| Tab (held) | Fast forward |
+
+All of them can be changed in Zakuro's menu (Esc).
+
+## Tested
+
+Played on a Windows 11 PC with the European game (title `0004000000062200`). See
+[docs/playtest.md](docs/playtest.md) for every stage that was played and how.
+
+## Build it yourself
+
+You don't need to: GitHub builds the release zip. If you want to, you need
+[Rust](https://rustup.rs), [Git](https://git-scm.com) and gcc from [MSYS2](https://www.msys2.org)
+(`pacman -S mingw-w64-ucrt-x86_64-gcc`, then put `C:\msys64\ucrt64\bin` on your PATH).
+
+```powershell
+# Zakuro v0.2.33 with this repo's patch, into .\zakuro
+powershell -ExecutionPolicy Bypass -File scripts\build-zakuro.ps1
+
+# recompile your game, once
+zakuro\target\release\zakuro.exe --recompile "C:\games\sonic-generations.cia"
+
+# play
+zakuro\target\release\zakuro.exe "C:\games\sonic-generations.cia"
+```
+
+`scripts\make-release.ps1` builds the release zip. How it all works is in
+[for-nerds.md](for-nerds.md).
+
+## Credits
+
+- [fearkov](https://github.com/fearkov) for Zakuro and 3dsrecomp (MIT, see
+  `zakuro-patch/LICENSE-zakuro.txt`). They do the real work here.
+- Made with the help of Claude (AI), which wrote the launcher, the patch and these notes, and did
+  the playtesting.
+- Sonic Generations is © SEGA. This project is not affiliated with or endorsed by SEGA or Nintendo.
+  It contains none of their files.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

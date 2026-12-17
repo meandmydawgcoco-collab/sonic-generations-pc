@@ -1,0 +1,212 @@
+diff --git a/crates/zakuro-core/src/recompiled.rs b/crates/zakuro-core/src/recompiled.rs
+index 514e86f..1af3631 100644
+--- a/crates/zakuro-core/src/recompiled.rs
++++ b/crates/zakuro-core/src/recompiled.rs
+@@ -20,6 +20,11 @@ pub fn installed(program_id: u64) -> Option<std::path::PathBuf> {
+     recomp_abi::installed(program_id)
+ }
+ 
++/// where `3dsrecomp build` puts a title's lib, there or not: %APPDATA%\3dsrecomp on Windows, ~/.local/share/3dsrecomp on Linux
++pub fn library_path(program_id: u64) -> Option<std::path::PathBuf> {
++    Some(recomp_abi::library_dir()?.join(recomp_abi::library_name(program_id)))
++}
++
+ /// is the lib at path worth rebuilding, from an older 3dsrecomp than this build has or not running at all
+ pub fn outdated(path: &Path) -> bool {
+     !recomp_abi::Library::open(path).is_ok_and(|code| code.generation() >= recomp_abi::GENERATION)
+diff --git a/crates/zakuro/src/cli.rs b/crates/zakuro/src/cli.rs
+index c1278b1..0841051 100644
+--- a/crates/zakuro/src/cli.rs
++++ b/crates/zakuro/src/cli.rs
+@@ -76,12 +76,18 @@ options:
+   --fast-forward <n>               fast forward at most n times the console's speed
+   --state-save <file>              with --headless, save the state to file after the frames
+   --state-load <file>              start the game from a state saved to file
++  --recompile <rom> [update]       recompile the game (w/ its update), then exit
++  --title-id <rom>                 print the game's title id, then exit
+   --data <dir>                     where saves live (default: the system's
+                                    place for data, ~/.local/share/zakuro,
+                                    ~/Library/Application Support/zakuro or
+                                    %APPDATA%\\zakuro)
+   -h, --help                       show this message
+ 
++Portable mode: make a folder named portable next to the program, and the
++settings, saves, caches, logs and recompiled games are kept in it instead of
++the system's places (Windows and Linux).
++
+ The system font cannot be generated: put a dump at sysdata/shared_font.bin, in
+ the working directory or where saves live, for titles that render text with it.
+ ";
+diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
+index 301e984..215dcc9 100644
+--- a/crates/zakuro/src/lib.rs
++++ b/crates/zakuro/src/lib.rs
+@@ -15,6 +15,7 @@ mod pro_controller;
+ mod recompile;
+ mod report;
+ mod settings;
++mod portable;
+ mod zig;
+ 
+ use std::path::{Path, PathBuf};
+@@ -67,7 +68,43 @@ pub fn run(linked: Option<Linked>) {
+ 
+ /// runs the emulator like run does, w/ an overlay over the game
+ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
++    // a folder named portable next to the program keeps everything in it, set up b4 anything looks for its places
++    let portable = portable::setup();
+     report::init();
++    if let Some(dir) = &portable {
++        log::info!("portable mode: settings, saves, caches and the recompiled game are kept in {}", dir.display());
++    }
++
++    // zakuro --title-id <rom>: prints the game's title id, then exits
++    let args: Vec<String> = std::env::args().collect();
++    if args.len() == 3 && args[1] == "--title-id" {
++        std::process::exit(match zakuro_fs::Title::load(Path::new(&args[2])) {
++            Ok(title) => {
++                println!("{:016X}", title.program_id());
++                0
++            }
++            Err(error) => {
++                eprintln!("zakuro: the game can't be read, {error}");
++                1
++            }
++        });
++    }
++    // --recompile <game> [update] [--download-compiler], the one-click launcher's and RecompLauncher's setup step
++    if args.get(1).is_some_and(|arg| arg == "--recompile") {
++        let download = args.iter().any(|arg| arg == "--download-compiler");
++        let files: Vec<&String> = args[2..].iter().filter(|arg| !arg.starts_with("--")).collect();
++        let Some(rom) = files.first() else {
++            eprintln!("zakuro: --recompile needs the game's file");
++            std::process::exit(2);
++        };
++        std::process::exit(match recompile::now(Path::new(rom.as_str()), files.get(1).map(|update| Path::new(update.as_str())), download) {
++            Ok(()) => 0,
++            Err(error) => {
++                eprintln!("zakuro: recompiling failed, {error}");
++                1
++            }
++        });
++    }
+ 
+     let options = match cli::parse() {
+         Ok(options) => options,
+diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
+new file mode 100644
+index 0000000..299cc02
+--- /dev/null
++++ b/crates/zakuro/src/portable.rs
+@@ -0,0 +1,40 @@
++//! portable mode: a folder named `portable` next to the program gets everything Zakuro writes, settings, saves,
++//! save states, mods, logs, the shader cache, the recompiled game, downloaded tools and temp files, instead of
++//! the user's own folders (%APPDATA%, %LOCALAPPDATA% and %TEMP% on Windows, ~/.config, ~/.local/share,
++//! ~/.cache and /tmp on Linux; macOS' places aren't moved)
++//!
++//! Zakuro and 3dsrecomp find those places thru the environment, so pointing it at the folder, once and first
++//! thing, sends them all there, the compilers the recompile runs too. Without the folder nothing changes.
++//! In it things lie like they do in the user's folders: portable/zakuro, portable/3dsrecomp, portable/temp.
++
++use std::path::PathBuf;
++
++/// the name of the folder next to the program that turns portable mode on
++pub const FOLDER: &str = "portable";
++
++/// the portable folder next to the program, when there's one
++pub fn folder() -> Option<PathBuf> {
++    let exe = std::env::current_exe().ok()?;
++    let dir = exe.parent()?.join(FOLDER);
++    dir.is_dir().then_some(dir)
++}
++
++/// points the system's places for data, settings, caches and temp files at the portable folder when there's one,
++/// and says which it is. called before any thread starts, the environment is only safe to change then
++pub fn setup() -> Option<PathBuf> {
++    let dir = folder()?;
++    let temp = dir.join("temp");
++    let _ = std::fs::create_dir_all(&temp);
++    let (places, temps): (&[&str], &[&str]) = if cfg!(windows) {
++        (&["APPDATA", "LOCALAPPDATA"], &["TEMP", "TMP"])
++    } else {
++        (&["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"], &["TMPDIR"])
++    };
++    for name in places {
++        std::env::set_var(name, &dir);
++    }
++    for name in temps {
++        std::env::set_var(name, &temp);
++    }
++    Some(dir)
++}
+diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
+index 6d8b6b7..1e91e6e 100644
+--- a/crates/zakuro/src/recompile.rs
++++ b/crates/zakuro/src/recompile.rs
+@@ -150,6 +150,66 @@ impl Job {
+     }
+ }
+ 
++/// recompiles the game at rom right here, w/ the update found beside it, for the command line
++pub fn now(rom: &Path, given: Option<&Path>, download_compiler: bool) -> Result<(), String> {
++    let program_id = zakuro_fs::Title::load(rom).map_err(|error| error.to_string())?.program_id();
++    let beside = || crate::library::addons_beside(rom).and_then(|(update, _, _)| update).map(|update| update.path);
++    let update = given.map(Path::to_owned).or_else(beside);
++    println!("recompiling {program_id:016X}, update: {update:?}");
++    // what it's built from, kept beside the library: the same again needs no new build (RecompLauncher runs this after every release)
++    let size = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
++    let from = format!("zakuro {}|game {}|update {}", env!("CARGO_PKG_VERSION"), size(rom), update.as_deref().map_or(0, size));
++    let installed = zakuro_core::recompiled::library_path(program_id);
++    let stamp = installed.as_ref().map(|dll| dll.with_extension("built-with"));
++    if let (Some(dll), Some(stamp)) = (&installed, &stamp) {
++        if dll.exists() && std::fs::read_to_string(stamp).is_ok_and(|was| was == from) {
++            println!("progress 1 Already built");
++            return Ok(());
++        }
++        // a build cut short never looks finished
++        let _ = std::fs::remove_file(stamp);
++    }
++    println!("progress 0 Getting ready to build");
++    let compiler = match recomp3ds::compile::check(None) {
++        Ok(compiler) => compiler,
++        Err(error) => {
++            // Zig in Zakuro's tools folder, the one its window offers, downloaded only when asked (--download-compiler)
++            let tools = crate::zig::tools_dir(None).ok_or_else(|| error.to_string())?;
++            match crate::zig::installed(&tools) {
++                Some(compiler) => compiler,
++                None if download_compiler => {
++                    let arrived = |fraction: f32| println!("progress {:.3} Downloading the Zig compiler", fraction * 0.05);
++                    crate::zig::download(&tools, &arrived, &AtomicBool::new(false))?
++                }
++                None => return Err(format!("{error}, or add --download-compiler to download Zig")),
++            }
++        }
++    };
++    println!("progress 0.05 Turning the game's code into C");
++    let events = |event: Event| {
++        if let Event::Compiled { done, total } = event {
++            if done % 50 == 0 || done == total {
++                println!("compiled {done}/{total}");
++                let fraction = Stage::Compiling { done, total }.fraction();
++                println!("progress {fraction:.3} Compiling the game's code ({done} of {total})");
++            }
++        } else {
++            if matches!(event, Event::Built { .. }) {
++                println!("progress 0.95 Linking");
++            }
++            println!("{event:?}");
++        }
++    };
++    let stop = AtomicBool::new(false);
++    let path = recompile(rom, update.as_deref(), program_id, "game", None, compiler, &stop, &events)?;
++    println!("installed {}", path.display());
++    if let Some(stamp) = path.parent().map(|dir| dir.join(format!("{program_id:016X}.built-with"))) {
++        let _ = std::fs::write(stamp, &from);
++    }
++    println!("progress 1 Done");
++    Ok(())
++}
++
+ /// recompiles the game at rom, its code and its modules the way its update and its mods in data_dir leave them when they change any
+ #[allow(clippy::too_many_arguments)]
+ fn recompile(

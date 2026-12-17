@@ -7,7 +7,7 @@ dumped from your own 3DS with GodMode9.
 1. Double-click "Play Sonic Generations.exe".
 2. Pick your decrypted game (.cia, .3ds, .cci or .cxi).
 3. The first time, it recompiles the game into PC code (about 15 minutes).
-   If gcc isn't installed, it offers to install it (MSYS2, about 500 MB).
+   No questions: if there's no C compiler, it downloads Zig (about 50 MB).
    After that, every click goes straight to playing.
 
 Controls: a controller works like the 3DS's buttons.

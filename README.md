@@ -31,9 +31,9 @@ recompilation. Made and tested with the European version.
    unzip it anywhere.
 2. Double-click **Play Sonic Generations.exe** and pick your **decrypted** game (`.cia`, `.3ds`,
    `.cci` or `.cxi`). You can also drag the game onto the exe.
-3. The first time, it recompiles your game into PC code, which takes about 15 minutes. If the free
-   C compiler it needs (gcc, from MSYS2) isn't installed, it offers to install it for you. After that
-   it remembers your file, and every later click goes straight to playing.
+3. The first time, it recompiles your game into PC code, which takes about 15 minutes. It asks
+   nothing: if your PC has no C compiler, it downloads the free Zig compiler (about 50 MB) by
+   itself. After that it remembers your file, and every later click goes straight to playing.
 
 The zip has the launcher and the patched `zakuro.exe`, and nothing from the game. Both are built
 by GitHub's own machines from the code in this repo (see
@@ -53,8 +53,8 @@ recompiler's work files (about 1 GB) in `%LOCALAPPDATA%`.
 
 To keep it all in the folder you unzipped instead, make a new folder named **`portable`** next to
 `zakuro.exe` and `Play Sonic Generations.exe`, then start the game. If you played before, the
-launcher offers to move your saves, settings and recompiled game into it. If no C compiler is
-installed, it offers to download the free Zig compiler into `portable` instead of installing MSYS2.
+launcher lists where your earlier data is, so you can move it in. The Zig compiler, when it's needed,
+goes into `portable` too.
 
 ## Controls
 

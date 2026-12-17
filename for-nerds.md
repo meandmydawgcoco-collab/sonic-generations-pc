@@ -74,10 +74,10 @@ where they were written and tested first.
 1. Finds the game: the file dragged onto it, or the one picked last time, or asks with a file
    picker. It runs `zakuro.exe --title-id` on it; an encrypted file gets a plain-English message
    about GodMode9 instead of a crash.
-2. Recompiles once. It looks for gcc on PATH, then in `C:\msys64\ucrt64\bin`. With none, it offers
-   to install MSYS2's gcc through winget (or, in portable mode, to let Zakuro download Zig into
-   the portable folder). It remembers which game file the DLL was built from and only rebuilds
-   for a different one.
+2. Recompiles once, without asking anything. It looks for gcc on PATH, then in
+   `C:\msys64\ucrt64\bin`. With none, it passes `--download-compiler`, and Zakuro downloads the
+   free Zig compiler into its own tools folder (the portable folder in portable mode). It remembers
+   which game file the DLL was built from and only rebuilds for a different one.
 3. Adds this game's settings to Zakuro's `settings.toml` once (`[per_game.0004000000062200]`: 5x
    resolution, English, big top screen with the touch screen small beside it), and never touches
    them again, so changes made in Zakuro's menu stick.

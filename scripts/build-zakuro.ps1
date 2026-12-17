@@ -18,10 +18,16 @@ foreach ($tool in 'git', 'cargo') {
     }
 }
 
-if (-not (Test-Path $zakuro)) {
+if (-not (Test-Path (Join-Path $zakuro 'Cargo.toml'))) {
     Write-Host "Downloading Zakuro $tag..."
-    # kept w/ the line endings the patch was made against, whatever Git's set to convert
-    git -c core.autocrlf=false clone --depth 1 --branch $tag https://github.com/fearkov/zakuro.git $zakuro
+    # into the folder even when a build cache (zakuro\target) is already there, w/ the line endings
+    # the patch was made against, whatever Git's set to convert
+    New-Item -ItemType Directory -Force $zakuro | Out-Null
+    git -C $zakuro -c init.defaultBranch=main init -q
+    git -C $zakuro config core.autocrlf false
+    git -C $zakuro fetch -q --depth 1 https://github.com/fearkov/zakuro.git "refs/tags/${tag}:refs/tags/$tag"
+    if ($LASTEXITCODE -ne 0) { exit 1 }
+    git -C $zakuro checkout -q $tag
     if ($LASTEXITCODE -ne 0) { exit 1 }
 }
 

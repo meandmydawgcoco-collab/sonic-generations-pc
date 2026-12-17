@@ -63,6 +63,7 @@ fn run() -> Result<(), String> {
     }
 
     settings(&appdata, &title)?;
+    backup_saves(&appdata, &ours, &title);
 
     println!("Starting the game...");
     let mut play = Command::new(&zakuro);
@@ -212,12 +213,44 @@ fn settings(appdata: &Path, title: &str) -> Result<(), String> {
         text.push('\n');
     }
     text.push_str(&format!(
-        "\n{section}\nresolution = 5\nlanguage = \"english\"\nlayout = \"large_top\"\n"
+        "\n{section}\nresolution = 3\nlanguage = \"english\"\nlayout = \"large_top\"\n"
     ));
     let _ = std::fs::create_dir_all(settings.parent().unwrap());
     std::fs::write(&settings, text).map_err(|e| e.to_string())?;
-    println!("Sonic set to: big top screen with the touch screen beside it, 5x resolution, English.");
+    println!("Sonic set to: big top screen with the touch screen beside it, 3x resolution, English.");
     Ok(())
+}
+
+/// how many save backups are kept, the oldest go first
+const BACKUPS: usize = 10;
+
+/// copies the game's saves into backups/<when> before each start, keeping the last BACKUPS
+fn backup_saves(appdata: &Path, ours: &Path, title: &str) {
+    let saves = appdata.join("zakuro").join("user").join("savedata").join(title);
+    let Ok(entries) = std::fs::read_dir(&saves) else { return };
+    let files: Vec<PathBuf> = entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_file()).collect();
+    if files.is_empty() {
+        return;
+    }
+    let backups = ours.join("backups");
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let into = backups.join(when.to_string());
+    if std::fs::create_dir_all(&into).is_err() {
+        return;
+    }
+    for file in &files {
+        let _ = std::fs::copy(file, into.join(file.file_name().unwrap_or_default()));
+    }
+    // the folders are named by the time, so sorted they're oldest first
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(&backups)
+        .map(|entries| entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_dir()).collect())
+        .unwrap_or_default();
+    kept.sort_by_key(|path| path.file_name().and_then(|name| name.to_str()?.parse::<u64>().ok()).unwrap_or(0));
+    while kept.len() > BACKUPS {
+        let old = kept.remove(0);
+        let _ = std::fs::remove_dir_all(old);
+    }
+    println!("Saves backed up to {} (the last {BACKUPS} are kept).", into.display());
 }
 
 fn zakuro_running() -> bool {

@@ -15,7 +15,9 @@ Controls: a controller works like the 3DS's buttons.
             Enter = Start, Backspace = Select, mouse = touch screen
   Esc ........ Zakuro's menu (settings, controls, save states)
   F5 / F8 .... save state / load state
-  F9 / F10 ... arrange the two screens
+  R .......... restart the stage
+  F6 ......... speedrun timer on / off
+  F2 / F10 ... arrange the two screens
   F11 ........ full screen on / off
 
 Portable mode (keep everything in this folder, nothing in AppData on C:):

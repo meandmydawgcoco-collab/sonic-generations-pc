@@ -20,7 +20,11 @@ recompilation. Made and tested with the European version.
   [fearkov/3dsrecomp](https://github.com/fearkov/3dsrecomp) and runs on a lightly patched
   [fearkov/zakuro](https://github.com/fearkov/zakuro). Almost all of it runs as PC code: in testing,
   under 0.1% of the game's instructions were still run the slow way.
-- **Upscaling:** the launcher sets 5x the 3DS's resolution, which suits a 1080p screen.
+- **Upscaling:** the launcher sets 3x the 3DS's resolution (up to 8x in Zakuro's menu).
+- **Extras:** the intro logos are skipped, **R** restarts the stage instantly, **F6** shows a
+  speedrun timer, **F2** cycles the screen layouts, and your save is backed up before every start
+  (the last 10 are kept). The full list, and what's still being worked on, is in
+  [docs/remaster-status.md](docs/remaster-status.md).
 - **Sound and music** play.
 - **Playtested:** see [Tested](#tested) for what was played start to finish.
 
@@ -72,7 +76,9 @@ On the keyboard:
 | Mouse | Touches the bottom screen |
 | Esc | Zakuro's menu (settings, controls, save states) |
 | F5 / F8 | Save state / load state |
-| F9 / F10 | Change how the two screens are arranged |
+| R | Restart the stage |
+| F6 | Speedrun timer on and off |
+| F2 or F9 / F10 | Change how the two screens are arranged |
 | F11 | Full screen on and off |
 | Tab (held) | Fast forward |
 

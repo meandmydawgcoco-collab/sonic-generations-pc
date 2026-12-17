@@ -49,9 +49,9 @@ This repo adds the glue that makes it one click, and checks that this game works
 
 ## 3. What the Zakuro patch adds
 
-[`zakuro-patch/sonic-generations.patch`](zakuro-patch/sonic-generations.patch) is small (about 100
-lines) and applies to Zakuro v0.2.33. Unlike the Dream Team port, this game needed no fixes inside
-the emulator: it ran correctly on stock Zakuro. The patch only adds:
+[`zakuro-patch/sonic-generations.patch`](zakuro-patch/sonic-generations.patch)
+applies to Zakuro v0.2.33. Unlike the Dream Team port, this game needed no fixes inside
+the emulator: it ran correctly on stock Zakuro. The patch adds:
 
 - `zakuro.exe --recompile <game> [update] [--download-compiler]`: recompiles and exits, printing
   `progress <fraction> <what>` lines that the launcher and RecompLauncher show. It writes a
@@ -62,7 +62,13 @@ the emulator: it ran correctly on stock Zakuro. The patch only adds:
 - Portable mode (`crates/zakuro/src/portable.rs`): when a folder named `portable` sits next to the
   exe, Zakuro points `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP` at it before anything else starts,
   so Zakuro, 3dsrecomp and even the C compiler all write there.
-- `zakuro_core::recompiled::library_path`: where the DLL for a title goes, there or not.
+- `zakuro_core::recompiled::library_path`: where the DLL for a title goes, there or not. The build
+  also writes `recompiled.done` beside it, one name for every region, which RecompLauncher checks.
+- `crates/zakuro/src/sonic.rs`, on only for Sonic Generations' two title ids: the intro logos run
+  at full speed, muted, for their first 800 frames (`skip_intro_logos`, on by default); **R** presses
+  START, down, A for the player, which is the pause menu's Restart; **F6** shows a real-time timer in
+  Zakuro's corner text. None of it touches the game's memory. **F2** also cycles the layouts.
+- `portable.txt` next to the exe makes the `portable` folder, for the remaster plan's convention.
 
 These pieces come from the [Dream Team port](https://github.com/meandmydawgcoco-collab/dream-team-pc),
 where they were written and tested first.
@@ -78,10 +84,11 @@ where they were written and tested first.
    `C:\msys64\ucrt64\bin`. With none, it passes `--download-compiler`, and Zakuro downloads the
    free Zig compiler into its own tools folder (the portable folder in portable mode). It remembers
    which game file the DLL was built from and only rebuilds for a different one.
-3. Adds this game's settings to Zakuro's `settings.toml` once (`[per_game.0004000000062200]`: 5x
+3. Adds this game's settings to Zakuro's `settings.toml` once (`[per_game.0004000000062200]`: 3x
    resolution, English, big top screen with the touch screen small beside it), and never touches
    them again, so changes made in Zakuro's menu stick.
-4. Starts `zakuro.exe --fullscreen <game>`.
+4. Copies the save folder to `%APPDATA%\sonic-generations-pc\backups\<time>` and keeps the last 10.
+5. Starts `zakuro.exe --fullscreen <game>`.
 
 ## 5. RecompLauncher
 

@@ -14,7 +14,7 @@
     "program": ["zakuro.exe"],
     "args": ["--recompile", "{input:game}"],
     "label": "Recompiling the game's code for your PC (about 15 minutes, once)",
-    "done": ["{config}/3dsrecomp/0004000000062200.dll"],
+    "done": ["{config}/3dsrecomp/recompiled.done"],
     "options": [
       {
         "id": "zig",

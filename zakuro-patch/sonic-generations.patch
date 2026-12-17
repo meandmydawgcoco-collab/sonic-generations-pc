@@ -38,18 +38,19 @@ index c1278b1..0841051 100644
  the working directory or where saves live, for titles that render text with it.
  ";
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..215dcc9 100644
+index 301e984..6faebd6 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
-@@ -15,6 +15,7 @@ mod pro_controller;
+@@ -15,6 +15,8 @@ mod pro_controller;
  mod recompile;
  mod report;
  mod settings;
 +mod portable;
++mod sonic;
  mod zig;
  
  use std::path::{Path, PathBuf};
-@@ -67,7 +68,43 @@ pub fn run(linked: Option<Linked>) {
+@@ -67,7 +69,43 @@ pub fn run(linked: Option<Linked>) {
  
  /// runs the emulator like run does, w/ an overlay over the game
  pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
@@ -93,12 +94,89 @@ index 301e984..215dcc9 100644
  
      let options = match cli::parse() {
          Ok(options) => options,
+@@ -130,6 +168,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+         spent: Spent::default(),
+         paused: false,
+         fast_forward_key: false,
++        sonic: sonic::Extras::default(),
+         fast_forwarding: false,
+         focused: true,
+         next_shown: Instant::now(),
+@@ -443,6 +482,8 @@ struct App {
+     paused: bool,
+     /// Tab is held down, for fast forward
+     fast_forward_key: bool,
++    /// Sonic Generations' extras: intro skip, instant restart, speedrun timer
++    sonic: sonic::Extras,
+     /// whether the window is in front, for --focus-pad
+     focused: bool,
+     /// the game runs as fast as it can, its sound left out
+@@ -847,6 +888,18 @@ impl App {
+             // fast forward while it's held
+             self.fast_forward_key = pressed && self.game.is_some();
+         }
++        // Sonic Generations: R restarts the stage, F6 starts and stops the speedrun timer (when no console button is on them)
++        if pressed && !event.repeat && sonic::is_sonic(self.program_id()) && !self.menus.over_game() {
++            if code == KeyCode::KeyR && !self.settings.keys.binds(KeyCode::KeyR) {
++                let frame = self.game.as_ref().map_or(0, |game| game.frame);
++                self.sonic.restart(frame);
++                return;
++            }
++            if code == KeyCode::F6 && !self.settings.keys.binds(KeyCode::F6) {
++                self.sonic.toggle_timer();
++                return;
++            }
++        }
+         if pressed && !event.repeat {
+             match code {
+                 KeyCode::Escape if self.game.is_some() => {
+@@ -858,7 +911,8 @@ impl App {
+                     self.paused = !self.paused;
+                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
+                 }
+-                KeyCode::F9 => self.set_layout(self.active.layout.next()),
++                // F2 too, the key Sonic Generations' remaster plan uses
++                KeyCode::F9 | KeyCode::F2 => self.set_layout(self.active.layout.next()),
+                 KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
+                 KeyCode::F11 => self.toggle_fullscreen(),
+                 KeyCode::F5 if self.game.is_some() => self.save_state(),
+@@ -1357,7 +1411,9 @@ impl App {
+         let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
+         let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
+         let pad = self.focused || !self.options.focus_pad;
+-        let fast = playing && (self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
++        let intro = sonic::is_sonic(self.program_id())
++            && self.game.as_ref().is_some_and(|game| self.sonic.skipping_intro(game.frame, self.settings.skip_intro_logos));
++        let fast = playing && (intro || self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
+         if fast {
+             // the output waits out fast forward instead of running dry
+             if let Some(audio) = &self.audio {
+@@ -1450,6 +1506,10 @@ impl App {
+             None if self.options.focus_pad && !self.focused => self.keyboard.state(),
+             None => self.gamepads.apply(self.keyboard.state()),
+         };
++        let input = match game.system.title.as_ref().map(|title| title.program_id()) {
++            id if sonic::is_sonic(id) => self.sonic.input(game.frame, input),
++            _ => input,
++        };
+         game.frame += 1;
+         if let Some(recorder) = &mut game.recorder {
+             recorder.record(input);
+@@ -1700,7 +1760,7 @@ impl App {
+         let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
+             game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
+         });
+-        let corner = self.overlay_corner.clone().filter(|_| game.is_some());
++        let corner = self.overlay_corner.clone().or_else(|| self.sonic.timer()).filter(|_| game.is_some());
+         let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
+         let mut actions = Vec::new();
+         let overlay = gui.frame(window, |ui| {
 diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
 new file mode 100644
-index 0000000..299cc02
+index 0000000..244efcf
 --- /dev/null
 +++ b/crates/zakuro/src/portable.rs
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,43 @@
 +//! portable mode: a folder named `portable` next to the program gets everything Zakuro writes, settings, saves,
 +//! save states, mods, logs, the shader cache, the recompiled game, downloaded tools and temp files, instead of
 +//! the user's own folders (%APPDATA%, %LOCALAPPDATA% and %TEMP% on Windows, ~/.config, ~/.local/share,
@@ -113,10 +191,13 @@ index 0000000..299cc02
 +/// the name of the folder next to the program that turns portable mode on
 +pub const FOLDER: &str = "portable";
 +
-+/// the portable folder next to the program, when there's one
++/// the portable folder next to the program, when there's one. a file named portable.txt there makes the folder
 +pub fn folder() -> Option<PathBuf> {
 +    let exe = std::env::current_exe().ok()?;
 +    let dir = exe.parent()?.join(FOLDER);
++    if !dir.is_dir() && exe.parent()?.join("portable.txt").is_file() {
++        let _ = std::fs::create_dir_all(&dir);
++    }
 +    dir.is_dir().then_some(dir)
 +}
 +
@@ -140,10 +221,10 @@ index 0000000..299cc02
 +    Some(dir)
 +}
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
-index 6d8b6b7..1e91e6e 100644
+index 6d8b6b7..8b44abf 100644
 --- a/crates/zakuro/src/recompile.rs
 +++ b/crates/zakuro/src/recompile.rs
-@@ -150,6 +150,66 @@ impl Job {
+@@ -150,6 +150,70 @@ impl Job {
      }
  }
  
@@ -203,6 +284,10 @@ index 6d8b6b7..1e91e6e 100644
 +    if let Some(stamp) = path.parent().map(|dir| dir.join(format!("{program_id:016X}.built-with"))) {
 +        let _ = std::fs::write(stamp, &from);
 +    }
++    // one name whatever the game's region, for launchers that check a file is there (RecompLauncher's "done")
++    if let Some(done) = path.parent().map(|dir| dir.join("recompiled.done")) {
++        let _ = std::fs::write(done, format!("{program_id:016X}"));
++    }
 +    println!("progress 1 Done");
 +    Ok(())
 +}
@@ -210,3 +295,128 @@ index 6d8b6b7..1e91e6e 100644
  /// recompiles the game at rom, its code and its modules the way its update and its mods in data_dir leave them when they change any
  #[allow(clippy::too_many_arguments)]
  fn recompile(
+diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
+index 5f8d429..5ce6242 100644
+--- a/crates/zakuro/src/settings.rs
++++ b/crates/zakuro/src/settings.rs
+@@ -566,6 +566,8 @@ pub struct Settings {
+     pub volume: f32,
+     pub mute: bool,
+     pub show_fps: bool,
++    /// Sonic Generations: run its intro logos at full speed, muted
++    pub skip_intro_logos: bool,
+     /// a picture behind the library
+     pub background: Option<PathBuf>,
+     /// how much of it shows, 0 to 1
+@@ -616,6 +618,7 @@ impl Default for Settings {
+             volume: 1.0,
+             mute: false,
+             show_fps: false,
++            skip_intro_logos: true,
+             background: None,
+             background_opacity: 0.35,
+             keys: Keys::default(),
+diff --git a/crates/zakuro/src/sonic.rs b/crates/zakuro/src/sonic.rs
+new file mode 100644
+index 0000000..a689daf
+--- /dev/null
++++ b/crates/zakuro/src/sonic.rs
+@@ -0,0 +1,98 @@
++//! Sonic Generations (3DS) extras, on only for its titles: the intro logos skipped (run at full speed, muted),
++//! an instant stage restart key (the pause menu's own Restart, pressed for the player), and a speedrun timer
++//! in the corner. Nothing here reads or writes the game's memory: it only presses the game's own buttons.
++
++use std::time::Instant;
++
++use zakuro_core::services::hid::{InputState, PadState};
++
++/// Europe's and America's
++pub const TITLES: [u64; 2] = [0x0004_0000_0006_2200, 0x0004_0000_0006_2300];
++
++/// the SEGA and Sonic Team logos are over by this frame (the title shows at about 900)
++pub const INTRO_FRAMES: u64 = 800;
++
++pub fn is_sonic(program_id: Option<u64>) -> bool {
++    program_id.is_some_and(|id| TITLES.contains(&id))
++}
++
++#[derive(Default)]
++pub struct Extras {
++    /// the frame the restart presses began on
++    restart_at: Option<u64>,
++    /// the speedrun timer, from when it was started (or the stage restarted)
++    timer_from: Option<Instant>,
++}
++
++impl Extras {
++    /// runs the logos at full speed when asked to
++    pub fn skipping_intro(&self, frame: u64, skip: bool) -> bool {
++        skip && frame < INTRO_FRAMES
++    }
++
++    /// pause, down to Restart, pick it: the stage starts over. the timer starts over with it when it's on
++    pub fn restart(&mut self, frame: u64) {
++        if self.restart_at.is_none() {
++            self.restart_at = Some(frame);
++            if self.timer_from.is_some() {
++                self.timer_from = Some(Instant::now());
++            }
++        }
++    }
++
++    /// the timer on or off
++    pub fn toggle_timer(&mut self) {
++        self.timer_from = match self.timer_from {
++            Some(_) => None,
++            None => Some(Instant::now()),
++        };
++    }
++
++    /// the player's input, or the restart's presses while they go on
++    pub fn input(&mut self, frame: u64, input: InputState) -> InputState {
++        let Some(at) = self.restart_at else { return input };
++        let pressed = match frame.saturating_sub(at) {
++            0..=5 => PadState::START,
++            30..=35 => PadState::DOWN,
++            50..=55 => PadState::A,
++            61.. => {
++                self.restart_at = None;
++                return input;
++            }
++            _ => PadState::empty(),
++        };
++        InputState { buttons: pressed, circle_x: 0.0, circle_y: 0.0, c_stick_x: 0.0, c_stick_y: 0.0, touch: None, ..input }
++    }
++
++    /// the timer's text, m:ss.cc, when it's on
++    pub fn timer(&self) -> Option<String> {
++        let ms = self.timer_from?.elapsed().as_millis();
++        Some(format!("Timer {}:{:02}.{:02}", ms / 60_000, ms / 1000 % 60, ms / 10 % 100))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn restart_presses_start_down_a_then_lets_go() {
++        let mut extras = Extras::default();
++        extras.restart(100);
++        let held = |extras: &mut Extras, frame| extras.input(frame, InputState::default()).buttons;
++        assert_eq!(held(&mut extras, 100), PadState::START);
++        assert_eq!(held(&mut extras, 132), PadState::DOWN);
++        assert_eq!(held(&mut extras, 152), PadState::A);
++        assert_eq!(held(&mut extras, 170), PadState::empty());
++        assert!(extras.restart_at.is_none());
++    }
++
++    #[test]
++    fn intro_only_for_its_frames_and_when_asked() {
++        let extras = Extras::default();
++        assert!(extras.skipping_intro(10, true));
++        assert!(!extras.skipping_intro(INTRO_FRAMES, true));
++        assert!(!extras.skipping_intro(10, false));
++        assert!(is_sonic(Some(0x0004_0000_0006_2300)) && !is_sonic(Some(1)) && !is_sonic(None));
++    }
++}

@@ -1,0 +1,80 @@
+# Builds the player (patched Zakuro) and the one-click launcher for Windows on GitHub's machines, so nobody's own
+# PC has to. A version tag puts the zip in a draft release to look over first. NO game files are involved anywhere:
+# players bring their own copy, and the game's code is recompiled on their own PC.
+name: Build and release
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  no-game-files:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nothing from the game is in this repo
+        run: |
+          if git ls-files | grep -iE '\.(3ds|cci|cxi|cia|app|cpk|amb|bcres|acb|bcwav|sav|state|so|dll|dylib|exe|png|ppm|wav)$|(^|/)(code\.bin|exheader\.bin|exefs|romfs|dumps)(/|$)'; then
+            echo "::error::these look like game files or programs"
+            exit 1
+          fi
+
+  windows:
+    needs: no-game-files
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            zakuro
+            launcher
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          version="$(tr -d '\r\n' < VERSION)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but the VERSION file says $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts\make-release.ps1 ${{ steps.version.outputs.version }}
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      # started once packed: it has to run, with no game
+      - name: Try it
+        shell: pwsh
+        run: |
+          Expand-Archive dist\SonicGenerationsPC-v${{ steps.version.outputs.version }}-Windows-x64.zip try
+          $env:RUST_LOG = 'info'
+          .\try\zakuro.exe --test-pattern --headless 1 --mute
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # only programs, the manifest and text in the zip
+          $bad = Get-ChildItem -Recurse try | Where-Object { -not $_.PSIsContainer -and $_.Extension -notin '.exe', '.json', '.txt' }
+          if ($bad) { $bad | ForEach-Object { Write-Host "::error::unexpected file $($_.Name)" }; exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SonicGenerationsPC-windows
+          path: dist/SonicGenerationsPC-v*-Windows-x64.zip
+          if-no-files-found: error
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          notes="docs/release-notes/v${{ steps.version.outputs.version }}.md"
+          gh release create "$GITHUB_REF_NAME" dist/SonicGenerationsPC-v*-Windows-x64.zip --draft --title "Sonic Generations PC $GITHUB_REF_NAME" --notes-file "$notes"

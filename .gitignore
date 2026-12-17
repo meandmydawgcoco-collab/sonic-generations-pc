@@ -1,0 +1,35 @@
+# BRING YOUR OWN GAME: nothing from the game ever goes in this repository
+*.cia
+*.3ds
+*.cci
+*.cxi
+*.ncch
+*.app
+*.romfs
+*.exefs
+*.cpk
+*.amb
+*.bcres
+*.acb
+*.bcwav
+code.bin
+exheader.bin
+*.dll
+*.so
+*.hints
+*.sav
+*.png
+*.ppm
+*.wav
+*.log
+# the recompiler's output (C made from the game's code)
+gen/
+out/
+input/
+extracted/
+dumps/
+shots/
+# builds
+target/
+zakuro/
+dist/

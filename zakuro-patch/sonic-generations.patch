@@ -221,10 +221,10 @@ index 0000000..244efcf
 +    Some(dir)
 +}
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
-index 6d8b6b7..8b44abf 100644
+index 6d8b6b7..4b99572 100644
 --- a/crates/zakuro/src/recompile.rs
 +++ b/crates/zakuro/src/recompile.rs
-@@ -150,6 +150,70 @@ impl Job {
+@@ -150,6 +150,73 @@ impl Job {
      }
  }
  
@@ -242,6 +242,9 @@ index 6d8b6b7..8b44abf 100644
 +    if let (Some(dll), Some(stamp)) = (&installed, &stamp) {
 +        if dll.exists() && std::fs::read_to_string(stamp).is_ok_and(|was| was == from) {
 +            println!("progress 1 Already built");
++            if let Some(done) = dll.parent().map(|dir| dir.join("recompiled.done")) {
++                let _ = std::fs::write(done, format!("{program_id:016X}"));
++            }
 +            return Ok(());
 +        }
 +        // a build cut short never looks finished

@@ -38,7 +38,7 @@ index c1278b1..0841051 100644
  the working directory or where saves live, for titles that render text with it.
  ";
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..15abaee 100644
+index 301e984..ad687ea 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -15,6 +15,8 @@ mod pro_controller;
@@ -50,10 +50,11 @@ index 301e984..15abaee 100644
  mod zig;
  
  use std::path::{Path, PathBuf};
-@@ -67,7 +69,43 @@ pub fn run(linked: Option<Linked>) {
+@@ -67,7 +69,44 @@ pub fn run(linked: Option<Linked>) {
  
  /// runs the emulator like run does, w/ an overlay over the game
  pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
++    attach_console();
 +    // a folder named portable next to the program keeps everything in it, set up b4 anything looks for its places
 +    let portable = portable::setup();
      report::init();
@@ -94,7 +95,7 @@ index 301e984..15abaee 100644
  
      let options = match cli::parse() {
          Ok(options) => options,
-@@ -130,6 +168,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -130,6 +169,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          spent: Spent::default(),
          paused: false,
          fast_forward_key: false,
@@ -103,7 +104,37 @@ index 301e984..15abaee 100644
          fast_forwarding: false,
          focused: true,
          next_shown: Instant::now(),
-@@ -443,6 +483,10 @@ struct App {
+@@ -202,6 +243,29 @@ fn show_folder(folder: &Path) {
+ }
+ 
+ /// the system's place for a program's data
++/// zakuro.exe is a window program on Windows: started from a terminal, its text goes to that terminal's console,
++/// and piped (RecompLauncher's setup step, the one-click launcher) it goes down the pipe as it always did
++fn attach_console() {
++    #[cfg(windows)]
++    {
++        #[link(name = "kernel32")]
++        extern "system" {
++            fn GetStdHandle(which: u32) -> isize;
++            fn AttachConsole(process: u32) -> i32;
++        }
++        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
++        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
++        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
++        // SAFETY: both only read or set up this process' standard handles
++        unsafe {
++            let none = |handle: isize| handle == 0 || handle == -1;
++            if none(GetStdHandle(STD_OUTPUT_HANDLE)) && none(GetStdHandle(STD_ERROR_HANDLE)) {
++                AttachConsole(ATTACH_PARENT_PROCESS);
++            }
++        }
++    }
++}
++
+ fn default_data_dir() -> Option<PathBuf> {
+     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+     let dir = if cfg!(windows) {
+@@ -443,6 +507,10 @@ struct App {
      paused: bool,
      /// Tab is held down, for fast forward
      fast_forward_key: bool,
@@ -114,7 +145,7 @@ index 301e984..15abaee 100644
      /// whether the window is in front, for --focus-pad
      focused: bool,
      /// the game runs as fast as it can, its sound left out
-@@ -547,7 +591,7 @@ impl ApplicationHandler for App {
+@@ -547,7 +615,7 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -123,7 +154,7 @@ index 301e984..15abaee 100644
                  backend.set_orientation(self.orientation.screen_orientation());
                  backend.set_top_width(self.active.top_shape.width());
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -847,6 +891,18 @@ impl App {
+@@ -847,6 +915,18 @@ impl App {
              // fast forward while it's held
              self.fast_forward_key = pressed && self.game.is_some();
          }
@@ -142,7 +173,7 @@ index 301e984..15abaee 100644
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
-@@ -858,7 +914,8 @@ impl App {
+@@ -858,7 +938,8 @@ impl App {
                      self.paused = !self.paused;
                      log::info!("{}", if self.paused { "paused" } else { "resumed" });
                  }
@@ -152,7 +183,7 @@ index 301e984..15abaee 100644
                  KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
-@@ -904,7 +961,7 @@ impl App {
+@@ -904,7 +985,7 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -161,7 +192,7 @@ index 301e984..15abaee 100644
          // w/ the top screen alone there's nothing to touch
          let Some(bottom) = bottom else {
              self.keyboard.touch(None);
-@@ -1036,6 +1093,14 @@ impl App {
+@@ -1036,6 +1117,14 @@ impl App {
          }
      }
  
@@ -176,7 +207,7 @@ index 301e984..15abaee 100644
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
          if let Some(backend) = &mut self.backend {
-@@ -1049,8 +1114,12 @@ impl App {
+@@ -1049,8 +1138,12 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -190,7 +221,7 @@ index 301e984..15abaee 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1066,7 +1135,12 @@ impl App {
+@@ -1066,7 +1159,12 @@ impl App {
  
      /// the window size that fits the screens at the chosen scale
      fn window_size(&self) -> winit::dpi::Size {
@@ -204,7 +235,7 @@ index 301e984..15abaee 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
-@@ -1357,7 +1431,9 @@ impl App {
+@@ -1357,7 +1455,9 @@ impl App {
          let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
          let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
@@ -215,7 +246,7 @@ index 301e984..15abaee 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1450,12 +1526,30 @@ impl App {
+@@ -1450,12 +1550,30 @@ impl App {
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
              None => self.gamepads.apply(self.keyboard.state()),
          };
@@ -246,7 +277,7 @@ index 301e984..15abaee 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1700,12 +1794,25 @@ impl App {
+@@ -1700,12 +1818,25 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
@@ -273,6 +304,18 @@ index 301e984..15abaee 100644
                      actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref()));
                      if let Some(text) = &corner {
                          menus::corner(ui.ctx(), text);
+diff --git a/crates/zakuro/src/main.rs b/crates/zakuro/src/main.rs
+index 8a5163d..8bd1675 100644
+--- a/crates/zakuro/src/main.rs
++++ b/crates/zakuro/src/main.rs
+@@ -1,3 +1,7 @@
++// a window program on Windows, so starting it (from RecompLauncher, a shortcut or a double-click) opens no empty
++// console beside the game; run from a terminal its text still goes there, see run's attach_console
++#![cfg_attr(windows, windows_subsystem = "windows")]
++
+ fn main() {
+     zakuro::run(None);
+ }
 diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
 new file mode 100644
 index 0000000..0c6b2a1

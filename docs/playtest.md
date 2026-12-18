@@ -13,6 +13,7 @@ were played is in [for-nerds.md](../for-nerds.md#7-how-it-was-playtested).
 | 6 | Save file | Written after Act 1 and read back on the next start |
 | 7 | Stage select with more stages unlocked | Shows the other stages' cards and the Special Stage, Missions and Time Attack menus appear |
 | 8 | Sound | 74 seconds recorded and checked: steady, no dropouts |
+| 10 | Widescreen and overlays (v0.1.4) | Green Hill Act 1 and Act 2 played by a bot (running, jumping, spin dashes, a Game Over, the save screen, the Act 2 title card); at 16:9 the stages showed more at the sides with the HUD at its shape, the pause menu and its Help page showed over the top screen at the 3DS's shape with bars, clicking the top screen's ? opened Help, unpausing went back to 16:9; about 60 fps |
 | 9 | One-screen remaster layout (v0.1.2) | Green Hill Act 1: the top screen alone with the lives and START → GOAL bar over it; pausing brought both screens back with the pause menu; the stage/menu check was right on all 27 sampled screens (title, menus, stage select, loading, saving, pause, stage) |
 
 No crashes, freezes or graphics errors were seen in any run.

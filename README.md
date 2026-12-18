@@ -21,9 +21,15 @@ recompilation. Made and tested with the European version.
   [fearkov/zakuro](https://github.com/fearkov/zakuro). Almost all of it runs as PC code: in testing,
   under 0.1% of the game's instructions were still run the slow way.
 - **One screen, like a remaster:** in stages the top screen fills the window alone, with the lives
-  counter and the START → GOAL bar from the bottom screen drawn small along its top edge. Menus and
-  the pause menu, which are on the touch screen, bring both screens back by themselves. **F2**
-  switches to the classic two-screen layouts.
+  counter and the START → GOAL bar from the bottom screen drawn small along its top edge, and the
+  **?** hint button in the bottom-right corner (click it). The pause menu shows as a panel over the
+  top screen (click its buttons too), and an act's title card shows the top screen alone. Other menus,
+  which are on the touch screen, bring both screens back by themselves. **F2** switches to the
+  classic two-screen layouts.
+- **Native widescreen (16:9):** the stages are drawn wider, so you see more of the level at the
+  sides instead of a stretched picture. The HUD keeps its true shape, and screens without 3D (menus,
+  the pause screen) show at the 3DS's shape with black bars instead of being stretched. Turn it off,
+  or pick 21:9, in Zakuro's menu (**Esc** → Top screen shape / Widescreen).
 - **Upscaling:** the launcher sets 3x the 3DS's resolution (up to 8x in Zakuro's menu).
 - **Extras:** the intro logos are skipped, **R** restarts the stage instantly, **F6** shows a
   speedrun timer, **F2** cycles the screen layouts, and your save is backed up before every start

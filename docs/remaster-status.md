@@ -13,6 +13,10 @@ that wasn't.
 | Instant stage restart | presses the pause menu's own Restart for you | **R** (keyboard) |
 | Speedrun timer | real-time timer in the corner; restarts with the stage when R is pressed | **F6** on/off |
 | One-screen remaster layout (the default) | in stages the top screen shows alone, with the bottom screen's lives counter and START → GOAL bar drawn small along its top edge; menus, the pause menu and anything else on the touch screen bring both screens back by themselves | **F2** or the Screens setting |
+| Pause menu over the top screen | in the remaster layout the pause menu (and its Help and Controls pages) shows as a panel in the middle of the top screen; click it like the touch screen | — |
+| ? hint button on the top screen | the bottom screen's **?** shows in the top screen's lower right while the game shows it; clicking it opens the game's Help for that spot | mouse |
+| Act title cards on one screen | the "Green Hill ACT 2" card shows the top screen alone | — |
+| Native widescreen | 16:9 (or 21:9): the 3D is drawn wider so more of the stage shows; the HUD is kept at its shape; menus and the pause screen show at the 3DS's shape with bars, nothing is stretched | Esc menu → Top screen shape, Widescreen |
 | Screen layouts | one screen (remaster), top over bottom, side by side, big top + small bottom, top only, bottom only | **F2** or F9 cycles, F10 swaps |
 | Internal resolution 1x-8x | the 3D drawn at a multiple of the 3DS's resolution (3x by default) | Esc menu |
 | Smooth / Sharp / Pixels filters | how the picture is scaled | Esc menu |

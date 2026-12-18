@@ -1,3 +1,37 @@
+diff --git a/crates/zakuro-core/examples/boot.rs b/crates/zakuro-core/examples/boot.rs
+index 2dba0a4..13648e8 100644
+--- a/crates/zakuro-core/examples/boot.rs
++++ b/crates/zakuro-core/examples/boot.rs
+@@ -9,6 +9,9 @@ fn main() {
+     // Cranelift's JIT logs each shader it compiles in full at info
+     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,cranelift_jit=warn")).init();
+ 
++    if let Some(aspect) = std::env::var("ZAKURO_WIDESCREEN").ok().and_then(|value| value.parse().ok()) {
++        zakuro_gpu::widescreen::set_aspect(aspect);
++    }
+     let mut args = std::env::args().skip(1);
+     let Some(path) = args.next() else {
+         eprintln!("usage: boot <rom> [frames]");
+@@ -32,6 +35,7 @@ fn main() {
+         recompiled: std::env::var("ZAKURO_RECOMPILED").ok().map(Into::into),
+         // ZAKURO_FIND_RECOMPILED=1 runs the lib 3dsrecomp installed for it, like the frontend does
+         find_recompiled: std::env::var_os("ZAKURO_FIND_RECOMPILED").is_some(),
++        // ZAKURO_WIDESCREEN=1.7778 draws the top screen's 3D that wide, w/ its 2D squeezed to match
+         // ZAKURO_RASTERIZER=hardware draws on the host GPU
+         hardware_renderer: std::env::var("ZAKURO_RASTERIZER").is_ok_and(|v| v == "hardware"),
+         // ZAKURO_RESOLUTION=3 draws at 3x the console's resolution
+diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
+index 5f4504b..be9736a 100644
+--- a/crates/zakuro-core/src/lib.rs
++++ b/crates/zakuro-core/src/lib.rs
+@@ -341,6 +341,7 @@ impl System {
+         }
+         self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+         self.end_frame();
++        zakuro_gpu::widescreen::end_frame();
+         FrameOutcome::Completed
+     }
+ 
 diff --git a/crates/zakuro-core/src/recompiled.rs b/crates/zakuro-core/src/recompiled.rs
 index 514e86f..1af3631 100644
 --- a/crates/zakuro-core/src/recompiled.rs
@@ -14,6 +48,512 @@ index 514e86f..1af3631 100644
  /// is the lib at path worth rebuilding, from an older 3dsrecomp than this build has or not running at all
  pub fn outdated(path: &Path) -> bool {
      !recomp_abi::Library::open(path).is_ok_and(|code| code.generation() >= recomp_abi::GENERATION)
+diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
+index b60cb43..2e95e52 100644
+--- a/crates/zakuro-gpu/src/backend/mod.rs
++++ b/crates/zakuro-gpu/src/backend/mod.rs
+@@ -98,6 +98,9 @@ pub enum ScreenLayout {
+     BottomOnly,
+     /// the top screen big, the bottom one small at its lower right
+     LargeTop,
++    /// the top screen alone, the bottom one over its middle at three quarters of its size, for a menu the game
++    /// puts on the bottom screen while the top shows a picture (Sonic's pause menu in the remaster layout)
++    BottomOverTop,
+ }
+ 
+ /// the orientation of both screens, north is up
+@@ -160,7 +163,7 @@ impl ScreenLayout {
+         match self {
+             ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
+             ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
+-            ScreenLayout::TopOnly => (top_width, 240.0),
++            ScreenLayout::TopOnly | ScreenLayout::BottomOverTop => (top_width, 240.0),
+             ScreenLayout::BottomOnly => (320.0, 240.0),
+             ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
+         }
+@@ -174,6 +177,9 @@ pub const TOP_WIDTH: f32 = 400.0;
+ /// the bottom screen's size next to the big top one, half the console's
+ const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
+ 
++/// the bottom screen's size over the top one, of its own
++const OVER_TOP_SCALE: f32 = 0.75;
++
+ /// figures out where the screens go in a window, keeping the 3DS's aspect ratio (or the top screen top_w wide),
+ /// rotating and centering them, scaled by a whole number when integer asks and the window has room
+ /// a screen that doesn't show has no place
+@@ -223,6 +229,15 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+             })
+         }
+         ScreenLayout::TopOnly => None,
++        ScreenLayout::BottomOverTop => {
++            let small = OVER_TOP_SCALE * scale;
++            Some(Viewport {
++                x: (top_w - 320.0 * OVER_TOP_SCALE) / 2.0 * scale,
++                y: (240.0 - 240.0 * OVER_TOP_SCALE) / 2.0 * scale,
++                width: 320.0 * small,
++                height: 240.0 * small,
++            })
++        }
+         ScreenLayout::BottomOnly => Some(Viewport {
+             x: 0.0,
+             y: 0.0,
+@@ -301,6 +316,28 @@ pub enum Shown {
+ /// the 3D shows when the title drew a picture for the right eye,
+ /// side by side shows the left one's twice otherwise so a 3D TV keeps its halves
+ pub fn place(window_width: u32, window_height: u32, arrangement: ScreenLayout, orientation: ScreenOrientation, top_width: f32, integer: bool, stereo: Stereo, right: bool) -> Vec<(Viewport, Shown)> {
++    let mut places = place_filled(window_width, window_height, arrangement, orientation, top_width, integer, stereo, right);
++    // widescreen on and a frame w/o 3D (a menu): the top screen at the console's shape in the middle of its place
++    if let Some(fill) = crate::widescreen::pillarbox(top_width) {
++        for (viewport, shown) in &mut places {
++            if *shown != Shown::Bottom {
++                *viewport = pillarboxed(*viewport, fill, orientation.is_portrait());
++            }
++        }
++    }
++    places
++}
++
++/// a top screen's place w/ only fill of its width used, in its middle, its height when it's turned on its side
++fn pillarboxed(viewport: Viewport, fill: f32, portrait: bool) -> Viewport {
++    match portrait {
++        false => Viewport { x: viewport.x + viewport.width * (1.0 - fill) / 2.0, width: viewport.width * fill, ..viewport },
++        true => Viewport { y: viewport.y + viewport.height * (1.0 - fill) / 2.0, height: viewport.height * fill, ..viewport },
++    }
++}
++
++/// the places, every top screen filling its own
++fn place_filled(window_width: u32, window_height: u32, arrangement: ScreenLayout, orientation: ScreenOrientation, top_width: f32, integer: bool, stereo: Stereo, right: bool) -> Vec<(Viewport, Shown)> {
+     let screens = |(top, bottom): (Option<Viewport>, Option<Viewport>), eye: Shown| {
+         top.map(|viewport| (viewport, eye)).into_iter().chain(bottom.map(|viewport| (viewport, Shown::Bottom)))
+     };
+@@ -427,6 +464,16 @@ mod tests {
+         assert_eq!((bottom.x, bottom.y, bottom.width, bottom.height), (80.0, 0.0, 640.0, 480.0));
+     }
+ 
++    #[test]
++    fn a_frame_without_3d_keeps_the_consoles_shape() {
++        let wide = Viewport { x: 0.0, y: 0.0, width: 1600.0, height: 900.0 };
++        let boxed = pillarboxed(wide, 0.9375, false);
++        assert_eq!((boxed.x, boxed.width, boxed.height), (50.0, 1500.0, 900.0));
++        assert!((boxed.width / boxed.height - 400.0 / 240.0).abs() < 1e-4);
++        let turned = pillarboxed(Viewport { x: 0.0, y: 0.0, width: 900.0, height: 1600.0 }, 0.9375, true);
++        assert_eq!((turned.y, turned.height, turned.width), (50.0, 1500.0, 900.0));
++    }
++
+     #[test]
+     fn all_layouts_center_the_visible_screens() {
+         for (arrangement, expected) in [
+@@ -434,6 +481,8 @@ mod tests {
+             (ScreenLayout::SideBySide, (Some((140.0, 380.0, 400.0, 240.0)), Some((540.0, 380.0, 320.0, 240.0)))),
+             (ScreenLayout::LargeTop, (Some((220.0, 380.0, 400.0, 240.0)), Some((620.0, 500.0, 160.0, 120.0)))),
+             (ScreenLayout::TopOnly, (Some((100.0, 260.0, 800.0, 480.0)), None)),
++            // the bottom screen at three quarters, in the middle of the top one
++            (ScreenLayout::BottomOverTop, (Some((100.0, 260.0, 800.0, 480.0)), Some((260.0, 320.0, 480.0, 360.0)))),
+             (ScreenLayout::BottomOnly, (None, Some((20.0, 140.0, 960.0, 720.0)))),
+         ] {
+             let (top, bottom) = layout(1000, 1000, arrangement, ScreenOrientation::North, TOP_WIDTH, true);
+diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
+index 2b4a1e9..24aa08c 100644
+--- a/crates/zakuro-gpu/src/lib.rs
++++ b/crates/zakuro-gpu/src/lib.rs
+@@ -20,6 +20,7 @@ pub mod shader;
+ pub mod state;
+ pub mod tev;
+ pub mod texture;
++pub mod widescreen;
+ 
+ use format::ColorFormat;
+ pub use interpolation::Matches;
+@@ -1087,6 +1088,55 @@ impl Gpu {
+     /// kept out of write_internal, where every write paid for the stack a draw needs
+     #[inline(never)]
+     fn draw<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
++        // widescreen: the top screen's 3D projection drawn wider for this draw, or its 2D squeezed to keep its shape,
++        // the game's own put back after. a game may draw both screens into the one buffer, the viewport tells them apart
++        let top = widescreen::draws_top_screen(self.internal[REG_FRAMEBUFFER_DIMENSIONS])
++            && widescreen::top_viewport(self.internal[REG_VIEWPORT_WIDTH], self.internal[REG_VIEWPORT_HEIGHT]);
++        if !top || !widescreen::on() {
++            return self.draw_shaded(memory, renderer, indexed);
++        }
++        // the matrices it's handed can hold the 3D's projection while it draws 2D, so its own vertices say which:
++        // two points thru its shader, 3D sees them at different depths
++        self.vertex_shader.prepare();
++        let flat = raster::draws_flat(&self.internal, &self.vertex_shader);
++        widescreen::counted(!flat);
++        if flat && raster::covers_viewport(&self.internal, &self.vertex_shader, &self.fixed_attributes, memory, &mut self.resources, indexed) {
++            widescreen::covered();
++        }
++        let unwidened = if flat { None } else { self.widen_projection() };
++        let viewport = [REG_VIEWPORT_XY, REG_VIEWPORT_HEIGHT, REG_VIEWPORT_HEIGHT_RECIPROCAL];
++        let unsqueezed = viewport.map(|register| self.internal[register]);
++        let squeezed = flat.then(|| widescreen::squeeze_viewport(unsqueezed[0], unsqueezed[1], unsqueezed[2])).flatten();
++        if let Some((xy, half, reciprocal)) = squeezed {
++            (self.internal[REG_VIEWPORT_XY], self.internal[REG_VIEWPORT_HEIGHT], self.internal[REG_VIEWPORT_HEIGHT_RECIPROCAL]) = (xy, half, reciprocal);
++        }
++        self.draw_shaded(memory, renderer, indexed);
++        if let Some(uniforms) = unwidened {
++            self.vertex_shader.float_uniforms = uniforms;
++        }
++        if squeezed.is_some() {
++            for (register, value) in viewport.into_iter().zip(unsqueezed) {
++                self.internal[register] = value;
++            }
++        }
++    }
++
++    /// widens the vertex shader's perspective projections when widescreen's on, giving back the game's own to put
++    /// back after
++    fn widen_projection(&mut self) -> Option<Box<[shader::Vec4; shader::FLOAT_UNIFORMS]>> {
++        let mut wider = self.vertex_shader.float_uniforms.clone();
++        let count = widescreen::widen(&mut wider);
++        if count == 0 {
++            return None;
++        }
++        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
++            log::info!("widescreen: drawing the top screen's 3D wider, {count} projection(s) in this draw");
++        }
++        Some(std::mem::replace(&mut self.vertex_shader.float_uniforms, wider))
++    }
++
++    fn draw_shaded<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
+         if self.scouting {
+             self.prepare_shaders();
+             let handed = raster::hand_out(
+diff --git a/crates/zakuro-gpu/src/raster.rs b/crates/zakuro-gpu/src/raster.rs
+index 97e2f48..f384564 100644
+--- a/crates/zakuro-gpu/src/raster.rs
++++ b/crates/zakuro-gpu/src/raster.rs
+@@ -2967,6 +2967,53 @@ fn primitives<'a>(
+     hardware::Primitives::Triangles(assembled)
+ }
+ 
++/// whether a draw's vertex shader puts its vertices flat on the screen, w/o perspective: points at different places
++/// thru it come out w/ the same w, where 3D's w is how far away each one is. a geometry shader's draw counts as 3D
++pub(crate) fn draws_flat(registers: &[u32], unit: &ShaderUnit) -> bool {
++    if registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
++        return false;
++    }
++    let (register, component) = read_output_map(registers).position[3];
++    let points = [[0.0, 0.0, 0.0, 1.0], [0.37, -0.61, 0.83, 1.0], [-1.9, 2.3, -4.1, 1.0]].map(|point| [point; shader::INPUT_REGISTERS]);
++    let shaded = shade(registers, unit, &points);
++    let depths: Vec<f32> = shaded.iter().map(|outputs| outputs[register][component]).collect();
++    depths.iter().all(|&w| w.is_finite() && (w - depths[0]).abs() <= 1e-4 * depths[0].abs().max(1.0))
++}
++
++/// whether a small flat draw covers the whole of its viewport, a picture over the 3D drawn b4 it (a pause screen's):
++/// its vertices thru the shader reach every edge
++pub(crate) fn covers_viewport<M: GpuMemory>(
++    registers: &[u32],
++    vertex_shader: &ShaderUnit,
++    fixed_attributes: &[Vec4; 16],
++    memory: &mut M,
++    resources: &mut Resources,
++    indexed: bool,
++) -> bool {
++    let count = registers[REG_VERTEX_COUNT];
++    if !(3..=64).contains(&count) || registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
++        return false;
++    }
++    let scratch = resources.scratch.get_or_insert_with(Box::default);
++    read_indices(registers, memory, scratch, indexed);
++    scratch.plans.update(registers, fixed_attributes);
++    fetch(registers, memory, scratch, indexed);
++    let map = read_output_map(registers);
++    let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
++    for outputs in shade(registers, vertex_shader, &scratch.inputs) {
++        let at = |(register, component): (usize, usize)| outputs[register][component];
++        let w = at(map.position[3]);
++        if !(w.abs() > 1e-6) {
++            return false;
++        }
++        for axis in 0..2 {
++            let place = at(map.position[axis]) / w;
++            (low[axis], high[axis]) = (low[axis].min(place), high[axis].max(place));
++        }
++    }
++    (0..2).all(|axis| low[axis] <= -0.98 && high[axis] >= 0.98)
++}
++
+ /// the vertices of each triangle out of count of them, for a list, a strip (1) or a fan (2)
+ fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
+     match topology {
+diff --git a/crates/zakuro-gpu/src/widescreen.rs b/crates/zakuro-gpu/src/widescreen.rs
+new file mode 100644
+index 0000000..389f1aa
+--- /dev/null
++++ b/crates/zakuro-gpu/src/widescreen.rs
+@@ -0,0 +1,270 @@
++//! widescreen for games that never had it: the top screen's 3D drawn wider, so a 16:9 top screen shows more of the
++//! scene instead of stretching it
++//!
++//! a game hands the vertex shader its projection as four rows of float uniforms. a perspective one, alone or already
++//! multiplied into the model and view, has a last row that isn't (0, 0, 0, 1), and on the top screen its across row
++//! is 240/400 the length of its up and down one. scaling that across row by 5:3 over the wider shape draws that much
++//! more of the scene into the same 400 pixels, which the presenter then shows that much wider. flat 2D projections,
++//! the HUD's and menus', have the plain last row: those are squeezed toward the middle by as much instead, through
++//! the viewport, so shown wider they keep their own shape. a frame w/o any 3D (a menu, a pause screen) isn't squeezed
++//! and the presenter shows it at the console's shape w/ bars at its sides, so nothing's ever stretched
++
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++
++use crate::shader::{Vec4, FLOAT_UNIFORMS};
++
++/// the top screen's shape as width over height, 0 for the console's own, which turns this off
++static ASPECT: AtomicU32 = AtomicU32::new(0);
++
++/// the console's top screen, 400 by 240
++const CONSOLE_ASPECT: f32 = 400.0 / 240.0;
++
++/// how close a matrix's across row has to be to 240/400 of its up and down one
++const TOLERANCE: f32 = 0.01;
++
++/// this frame's draws to the top screen, and how many of them drew their 3D wider
++static TOP_DRAWS: AtomicU32 = AtomicU32::new(0);
++static WIDENED_DRAWS: AtomicU32 = AtomicU32::new(0);
++/// the frames lately drew 3D wider: they're shown wide and their 2D squeezed. the others at the console's shape
++static WIDE: AtomicBool = AtomicBool::new(false);
++/// frames in a row that disagreed w/ WIDE, it changes after two, so a frame between doesn't flicker it
++static AGAINST: AtomicU32 = AtomicU32::new(0);
++
++/// counts a draw to the top screen, widened when it drew 3D wider
++pub fn counted(widened: bool) {
++    TOP_DRAWS.fetch_add(1, Ordering::Relaxed);
++    if widened {
++        WIDENED_DRAWS.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++/// a flat draw covered the whole top screen: the 3D drawn b4 it this frame is hidden
++pub fn covered() {
++    WIDENED_DRAWS.store(0, Ordering::Relaxed);
++}
++
++/// frames in a row it takes to go from wide to the console's shape, more than back, so a flash over a stage doesn't
++/// flicker the bars
++const TO_FLAT: u32 = 8;
++const TO_WIDE: u32 = 2;
++
++/// ends a frame: whether it drew 3D wider decides how the next ones show. a frame that didn't draw the top screen
++/// (a game at 30 frames a second draws every other one) changes nothing
++pub fn end_frame() {
++    let draws = TOP_DRAWS.swap(0, Ordering::Relaxed);
++    let widened = WIDENED_DRAWS.swap(0, Ordering::Relaxed) > 0;
++    if aspect().is_none() {
++        WIDE.store(false, Ordering::Relaxed);
++        return;
++    }
++    if draws == 0 {
++        return;
++    }
++    if widened == WIDE.load(Ordering::Relaxed) {
++        AGAINST.store(0, Ordering::Relaxed);
++        return;
++    }
++    if AGAINST.fetch_add(1, Ordering::Relaxed) + 1 >= if widened { TO_WIDE } else { TO_FLAT } {
++        WIDE.store(widened, Ordering::Relaxed);
++        AGAINST.store(0, Ordering::Relaxed);
++    }
++}
++
++/// whether the top screen shows wide now: widescreen's on and the game's drawing 3D wider
++pub fn shown_wide() -> bool {
++    aspect().is_some() && WIDE.load(Ordering::Relaxed)
++}
++
++/// how much of a top screen top_width wide a frame w/o 3D fills, the console's shape in the middle, none when
++/// the whole of it's filled
++pub fn pillarbox(top_width: f32) -> Option<f32> {
++    (aspect().is_some() && !WIDE.load(Ordering::Relaxed) && top_width > 400.5).then(|| 400.0 / top_width)
++}
++
++/// a flat draw's viewport on the top screen squeezed toward its middle, so the wide picture shows it at its own
++/// shape: its offset's register (y the screen's across, the buffer being on its side) and its half height, the
++/// float24 register, and that's reciprocal. none while frames aren't wide
++pub fn squeeze_viewport(xy: u32, half: u32, reciprocal: u32) -> Option<(u32, u32, u32)> {
++    if !shown_wide() {
++        return None;
++    }
++    let squeeze = CONSOLE_ASPECT / aspect()?;
++    let decode = crate::shader::isa::decode_float24;
++    let (height, inverse) = (decode(half), decode(reciprocal));
++    if !(height > 0.0) {
++        return None;
++    }
++    let y = (((xy >> 16) & 0x3FF) << 22) as i32 >> 22;
++    // every point p across goes to the middle's 200 + (p - 200) × squeeze
++    let new_y = (200.0 + (y as f32 - 200.0) * squeeze).round() as i32;
++    let xy = (xy & !(0x3FF << 16)) | ((new_y as u32 & 0x3FF) << 16);
++    let inverse = if inverse > 0.0 { encode_float24(inverse / squeeze) } else { reciprocal };
++    Some((xy, encode_float24(height * squeeze), inverse))
++}
++
++/// a float24 the GPU's registers hold, for normal values
++fn encode_float24(value: f32) -> u32 {
++    if value == 0.0 {
++        return 0;
++    }
++    let bits = value.to_bits();
++    let sign = bits >> 31;
++    let exponent = ((bits >> 23) & 0xFF) + 63 - 127;
++    (sign << 23) | (exponent << 16) | ((bits >> 7) & 0xFFFF)
++}
++
++/// sets the shape the top screen's shown at, width over height, the console's own 5:3 or less turning widescreen off
++pub fn set_aspect(aspect: f32) {
++    let aspect = if aspect > CONSOLE_ASPECT + 0.01 { aspect } else { 0.0 };
++    ASPECT.store(aspect.to_bits(), Ordering::Relaxed);
++}
++
++/// whether widescreen's on
++pub fn on() -> bool {
++    aspect().is_some()
++}
++
++/// whether a draw's viewport, its half width and half height float24 registers, is the top screen's whole 240 by
++/// 400 (the bottom screen's 320 can share its buffer)
++pub fn top_viewport(half_width: u32, half_height: u32) -> bool {
++    let decode = crate::shader::isa::decode_float24;
++    (decode(half_width) - 120.0).abs() < 0.5 && (decode(half_height) - 200.0).abs() < 0.5
++}
++
++fn aspect() -> Option<f32> {
++    let aspect = f32::from_bits(ASPECT.load(Ordering::Relaxed));
++    (aspect > 0.0).then_some(aspect)
++}
++
++/// is this draw going to the top screen, a 240 by 400 buffer, the console's screens being on their sides
++pub fn draws_top_screen(dimensions: u32) -> bool {
++    let width = dimensions & 0x7FF;
++    let height = ((dimensions >> 12) & 0x3FF) + 1;
++    width == 240 && height == 400
++}
++
++fn length([x, y, z, _]: Vec4) -> f32 {
++    (x * x + y * y + z * z).sqrt()
++}
++
++/// widens every perspective projection in the uniforms, giving back how many it changed. none while it's off
++pub fn widen(uniforms: &mut [Vec4; FLOAT_UNIFORMS]) -> usize {
++    let Some(aspect) = aspect() else { return 0 };
++    let squeeze = CONSOLE_ASPECT / aspect;
++    let expected = 1.0 / CONSOLE_ASPECT;
++    let mut widened = 0;
++    let mut i = 0;
++    while i + 4 <= FLOAT_UNIFORMS {
++        let rows = [uniforms[i], uniforms[i + 1], uniforms[i + 2], uniforms[i + 3]];
++        let (a, b, depth, w) = (length(rows[0]), length(rows[1]), length(rows[2]), length(rows[3]));
++        // a perspective's last row reaches into x, y or z, and its depth row's there too
++        if w > 1e-4 && depth > 1e-4 && a > 1e-4 && b > 1e-4 {
++            let (across, ratio) = if a < b { (i, a / b) } else { (i + 1, b / a) };
++            if (ratio - expected).abs() < TOLERANCE {
++                uniforms[across] = uniforms[across].map(|v| v * squeeze);
++                widened += 1;
++                // its four rows are spoken for
++                i += 4;
++                continue;
++            }
++        }
++        i += 1;
++    }
++    widened
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn with_matrix(at: usize, rows: [Vec4; 4]) -> Box<[Vec4; FLOAT_UNIFORMS]> {
++        let mut uniforms = Box::new([[0.0; 4]; FLOAT_UNIFORMS]);
++        uniforms[at..at + 4].copy_from_slice(&rows);
++        uniforms
++    }
++
++    /// a top screen perspective, turned on its side like the console's, the across row 0.6 of the other
++    fn perspective() -> [Vec4; 4] {
++        let cot = 1.5;
++        [[0.0, cot, 0.0, 0.0], [-cot * 0.6, 0.0, 0.0, 0.0], [0.0, 0.0, -1.01, -2.0], [0.0, 0.0, -1.0, 0.0]]
++    }
++
++    #[test]
++    fn a_perspective_is_drawn_wider() {
++        set_aspect(16.0 / 9.0);
++        let mut uniforms = with_matrix(4, perspective());
++        assert_eq!(widen(&mut uniforms), 1);
++        let squeeze = (400.0 / 240.0) / (16.0 / 9.0);
++        assert!((uniforms[5][0] - (-1.5 * 0.6 * squeeze)).abs() < 1e-5, "{:?}", uniforms[5]);
++        assert_eq!(uniforms[4], [0.0, 1.5, 0.0, 0.0], "the up and down row stays");
++    }
++
++    #[test]
++    fn the_hud_keeps_its_shape() {
++        set_aspect(16.0 / 9.0);
++        // 400 by 240 flat, its last row plain
++        let ortho = [[0.0, 2.0 / 240.0, 0.0, -1.0], [-2.0 / 400.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
++        let mut uniforms = with_matrix(0, ortho);
++        assert_eq!(widen(&mut uniforms), 0);
++        assert_eq!(uniforms[1], ortho[1]);
++    }
++
++    #[test]
++    fn the_consoles_own_shape_changes_nothing() {
++        set_aspect(400.0 / 240.0);
++        let mut uniforms = with_matrix(0, perspective());
++        assert_eq!(widen(&mut uniforms), 0);
++        set_aspect(16.0 / 9.0);
++    }
++
++    #[test]
++    fn flat_draws_are_squeezed_and_frames_without_3d_get_bars() {
++        set_aspect(16.0 / 9.0);
++        let decode = crate::shader::isa::decode_float24;
++        // two frames of 3D make frames wide
++        for _ in 0..2 {
++            counted(true);
++            counted(false);
++            end_frame();
++        }
++        assert!(shown_wide() && pillarbox(240.0 * 16.0 / 9.0).is_none());
++        // a frame that didn't draw the top screen changes nothing
++        end_frame();
++        assert!(shown_wide());
++        // the whole screen's viewport, 0 and 200 half, goes to 12.5 (13) and 187.5
++        let (xy, half, inverse) = squeeze_viewport(0, encode_float24(200.0), encode_float24(1.0 / 200.0)).unwrap();
++        assert_eq!((xy >> 16) & 0x3FF, 13);
++        assert!((decode(half) - 187.5).abs() < 0.01 && (decode(inverse) - 1.0 / 187.5).abs() < 1e-5);
++        // its other half, the 240 down, stays
++        assert_eq!(squeeze_viewport(7, encode_float24(200.0), 0).unwrap().0 & 0xFFFF, 7);
++        // a flash over the 3D for a few frames stays wide
++        for _ in 0..TO_FLAT - 1 {
++            counted(true);
++            covered();
++            end_frame();
++        }
++        assert!(shown_wide());
++        // a picture over it for longer, or only 2D: shown at the console's shape in the middle, not squeezed
++        counted(false);
++        end_frame();
++        assert!(!shown_wide());
++        assert!((pillarbox(240.0 * 16.0 / 9.0).unwrap() - 0.9375).abs() < 1e-4);
++        assert!(squeeze_viewport(0, encode_float24(200.0), 0).is_none());
++        // off, no bars either
++        set_aspect(0.0);
++        assert!(pillarbox(240.0 * 16.0 / 9.0).is_none());
++        set_aspect(16.0 / 9.0);
++    }
++
++    #[test]
++    fn the_bottom_screens_viewport_in_the_same_buffer_is_left_alone() {
++        assert!(top_viewport(encode_float24(120.0), encode_float24(200.0)));
++        assert!(!top_viewport(encode_float24(120.0), encode_float24(160.0)));
++    }
++
++    #[test]
++    fn only_the_top_screens_buffer_counts() {
++        assert!(draws_top_screen(240 | (399 << 12) | 1 << 24));
++        assert!(!draws_top_screen(240 | (319 << 12) | 1 << 24));
++    }
++}
 diff --git a/crates/zakuro/src/cli.rs b/crates/zakuro/src/cli.rs
 index c1278b1..0841051 100644
 --- a/crates/zakuro/src/cli.rs
@@ -38,7 +578,7 @@ index c1278b1..0841051 100644
  the working directory or where saves live, for titles that render text with it.
  ";
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..fa7fc88 100644
+index 301e984..01cae24 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -15,6 +15,8 @@ mod pro_controller;
@@ -187,31 +727,49 @@ index 301e984..fa7fc88 100644
                  KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
-@@ -904,7 +989,7 @@ impl App {
+@@ -904,10 +989,18 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
 -        let (_, bottom) = layout(size.width, size.height, self.layout.screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
+-        // w/ the top screen alone there's nothing to touch
 +        let (_, bottom) = layout(size.width, size.height, self.shown(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
-         // w/ the top screen alone there's nothing to touch
++        // w/ the top screen alone there's nothing to touch, but Sonic's ? button that's drawn over it
          let Some(bottom) = bottom else {
-             self.keyboard.touch(None);
-@@ -1036,6 +1121,14 @@ impl App {
+-            self.keyboard.touch(None);
++            let hint = self.sonic_hud.stage && self.sonic_hud.hint && self.mouse_down && !self.orientation.screen_orientation().is_portrait();
++            let (top, _) = layout(size.width, size.height, self.shown(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
++            let pressed = top.filter(|_| hint).is_some_and(|top| {
++                let scale = top.width / self.top_shape.width();
++                let [left, up, width, height] = sonic::hint_place(self.top_shape.width());
++                let (x, y) = ((self.cursor.0 - top.x) / scale, (self.cursor.1 - top.y) / scale);
++                x >= left && y >= up && x < left + width && y < up + height
++            });
++            self.keyboard.touch(pressed.then_some(sonic::HINT_TOUCH));
+             return;
+         };
+         let x = self.cursor.0 - bottom.x;
+@@ -1036,8 +1129,19 @@ impl App {
          }
      }
  
-+    /// the screens as they show now: the remaster layout's top screen alone in a Sonic stage
++    /// the screens as they show now: the remaster layout's top screen alone in a Sonic stage, w/ the pause menu over it
 +    fn shown(&self) -> zakuro_gpu::ScreenLayout {
-+        match self.layout == settings::Screens::Remaster && self.sonic_hud.stage {
-+            true => zakuro_gpu::ScreenLayout::TopOnly,
++        match self.layout == settings::Screens::Remaster {
++            true => self.sonic_hud.layout(self.layout.screens()),
 +            false => self.layout.screens(),
 +        }
 +    }
 +
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
++        // a wide top screen gets the game's 3D drawn wider to fill it, its 2D kept at its shape
++        let aspect = if self.active.widescreen_3d { self.active.top_shape.width() / 240.0 } else { 0.0 };
++        zakuro_gpu::widescreen::set_aspect(aspect);
          if let Some(backend) = &mut self.backend {
-@@ -1049,8 +1142,12 @@ impl App {
+             backend.set_top_width(self.active.top_shape.width());
+             backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
+@@ -1049,8 +1153,12 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -225,7 +783,7 @@ index 301e984..fa7fc88 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1066,7 +1163,12 @@ impl App {
+@@ -1066,7 +1174,12 @@ impl App {
  
      /// the window size that fits the screens at the chosen scale
      fn window_size(&self) -> winit::dpi::Size {
@@ -239,7 +797,7 @@ index 301e984..fa7fc88 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
-@@ -1357,7 +1459,9 @@ impl App {
+@@ -1357,7 +1470,9 @@ impl App {
          let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
          let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
@@ -250,7 +808,7 @@ index 301e984..fa7fc88 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1450,12 +1554,30 @@ impl App {
+@@ -1450,12 +1565,28 @@ impl App {
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
              None => self.gamepads.apply(self.keyboard.state()),
          };
@@ -268,11 +826,9 @@ index 301e984..fa7fc88 100644
 +        let sonic_title = game.system.title.as_ref().is_some_and(|title| sonic::is_sonic(Some(title.program_id())));
 +        if sonic_title && self.layout == settings::Screens::Remaster && game.frame % 4 == 0 {
 +            let bottom = game.system.read_screen(Screen::Bottom);
-+            if self.sonic_hud.update(&bottom) {
-+                let shown = match self.sonic_hud.stage {
-+                    true => zakuro_gpu::ScreenLayout::TopOnly,
-+                    false => self.layout.screens(),
-+                };
++            let system = &mut game.system;
++            if self.sonic_hud.update(&bottom, || system.read_screen(Screen::Top)) {
++                let shown = self.sonic_hud.layout(self.layout.screens());
 +                if let Some(backend) = &mut self.backend {
 +                    backend.set_layout(shown);
 +                }
@@ -281,7 +837,7 @@ index 301e984..fa7fc88 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1700,12 +1822,25 @@ impl App {
+@@ -1700,12 +1831,25 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
@@ -320,6 +876,28 @@ index 8a5163d..8bd1675 100644
  fn main() {
      zakuro::run(None);
  }
+diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
+index d3478f8..9e60a98 100644
+--- a/crates/zakuro/src/menus.rs
++++ b/crates/zakuro/src/menus.rs
+@@ -730,6 +730,8 @@ impl Menus {
+                 filter(ui, &mut settings.filter);
+                 integer_scale(ui, &mut settings.integer_scale);
+                 top_shape(ui, &mut settings.top_shape);
++                ui.checkbox(&mut settings.widescreen_3d, "Widescreen: draw the 3D wider to fill a wide top screen")
++                    .on_hover_text("Shows more of the stage at the sides instead of stretching it. The HUD keeps its shape, and menus show at the console's shape with bars at the sides.");
+                 stereo_3d(ui, &mut settings.stereo);
+                 let stereo = settings.stereo != Stereo3d::Off;
+                 ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
+@@ -1086,7 +1088,7 @@ fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
+             }
+         })
+         .response
+-        .on_hover_text("Shows the top screen wider than the console's. Games still draw it at the console's shape, so only turn this on with a widescreen code for the game, which draws a wider scene to match.");
++        .on_hover_text("Shows the top screen wider than the console's. With Widescreen on, the game's 3D is drawn wider to fill it and nothing is stretched.");
+ }
+ 
+ fn stereo_3d(ui: &mut egui::Ui, value: &mut Stereo3d) {
 diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
 new file mode 100644
 index 0000000..0c6b2a1
@@ -460,7 +1038,7 @@ index 6d8b6b7..4b99572 100644
  #[allow(clippy::too_many_arguments)]
  fn recompile(
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..f4a3134 100644
+index 5f8d429..b8c432d 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -26,10 +26,13 @@ pub enum Screens {
@@ -495,7 +1073,33 @@ index 5f8d429..f4a3134 100644
          }
      }
  
-@@ -566,6 +570,8 @@ pub struct Settings {
+@@ -129,10 +133,13 @@ impl Filter {
+     }
+ }
+ 
++fn yes() -> bool {
++    true
++}
++
+ /// the top screen's shape
+-/// a game draws into 400x240 whatever this is,
+-/// so anything but the console's own only looks right w/ a widescreen code on,
+-/// which makes the game draw a wider scene into those pixels
++/// a game draws into 400x240 whatever this is, so a wider one draws the 3D wider to fill it (widescreen_3d) and
++/// squeezes the 2D to keep its shape, a screen w/o 3D shows at the console's shape w/ bars
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+ #[serde(rename_all = "snake_case")]
+ pub enum TopShape {
+@@ -560,12 +567,17 @@ pub struct Settings {
+     pub stereo: Stereo3d,
+     /// how deep games draw the 3D, the console's slider, 0 to 100
+     pub depth_3d: u32,
++    /// w/ a top screen wider than the console's, the game's 3D drawn wider to fill it, nothing stretched
++    #[serde(default = "yes")]
++    pub widescreen_3d: bool,
+     /// each eye gets the other's picture
+     pub swap_eyes: bool,
+     /// 0 to 1
      pub volume: f32,
      pub mute: bool,
      pub show_fps: bool,
@@ -504,7 +1108,12 @@ index 5f8d429..f4a3134 100644
      /// a picture behind the library
      pub background: Option<PathBuf>,
      /// how much of it shows, 0 to 1
-@@ -616,6 +622,7 @@ impl Default for Settings {
+@@ -612,10 +624,12 @@ impl Default for Settings {
+             top_shape: TopShape::Console,
+             stereo: Stereo3d::Off,
+             depth_3d: 50,
++            widescreen_3d: true,
+             swap_eyes: false,
              volume: 1.0,
              mute: false,
              show_fps: false,
@@ -512,12 +1121,29 @@ index 5f8d429..f4a3134 100644
              background: None,
              background_opacity: 0.35,
              keys: Keys::default(),
+@@ -749,6 +763,16 @@ fn path() -> Option<PathBuf> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn the_launchers_widescreen_line_reads() {
++        let settings: Settings = toml::from_str("[per_game.0004000000062200]\ntop_shape = \"wide16x9\"\nlayout = \"remaster\"\n").unwrap();
++        let sonic = settings.for_game(Some(0x0004000000062200));
++        assert_eq!(sonic.top_shape, TopShape::Wide16x9);
++        assert!(sonic.widescreen_3d, "on in a file from b4 it existed");
++    }
++
++    use super::*;
++
+     #[test]
+     fn settings_come_back_as_they_were_saved() {
+         let mut settings =
 diff --git a/crates/zakuro/src/sonic.rs b/crates/zakuro/src/sonic.rs
 new file mode 100644
-index 0000000..b67bed1
+index 0000000..91ab44e
 --- /dev/null
 +++ b/crates/zakuro/src/sonic.rs
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,501 @@
 +//! Sonic Generations (3DS) extras, on only for its titles: the intro logos skipped (run at full speed, muted),
 +//! an instant stage restart key (the pause menu's own Restart, pressed for the player), and a speedrun timer
 +//! in the corner. Nothing here reads or writes the game's memory: it only presses the game's own buttons.
@@ -598,6 +1224,14 @@ index 0000000..b67bed1
 +pub struct Hud {
 +    /// in a stage, the top screen alone
 +    pub stage: bool,
++    /// the pause menu, on the bottom screen, shown over the top screen's PAUSE picture
++    pub paused: bool,
++    /// an act's title card, its bar greyed on the bottom screen: the top screen alone, w/o the lives and bar
++    pub card: bool,
++    /// the ? button's up on the bottom screen (it opens the pause menu's help), shown and clicked on the top screen
++    pub hint: bool,
++    pending_hint: Option<egui::ColorImage>,
++    hint_texture: Option<egui::TextureHandle>,
 +    /// looks in a row that disagreed w/ stage, it changes after two (8 frames)
 +    against: u8,
 +    /// the bottom screen's pieces, cut out and w/ its grey made see-through, waiting to be textures
@@ -612,6 +1246,50 @@ index 0000000..b67bed1
 +const LIVES: [usize; 4] = [127, 38, 67, 23];
 +/// the START → GOAL bar, Sonic's head on it included
 +const BAR: [usize; 4] = [0, 64, 320, 50];
++/// the ? button at the bottom middle, it pops in and pulses, at its biggest about 70 across
++const HINT: [usize; 4] = [117, 160, 80, 80];
++/// where a touch presses it
++pub const HINT_TOUCH: (u16, u16) = (157, 203);
++/// its size and gap from the top screen's lower right corner there, console pixels
++const HINT_SIZE: f32 = 46.0;
++const HINT_GAP: f32 = 6.0;
++
++/// a pixel of the ? button: its oranges and the ?'s brown, not the red, black or grey behind it
++fn hint_pixel((r, g, b): (u8, u8, u8)) -> bool {
++    r > 120 && g >= 40 && b < 100
++}
++
++/// whether the bottom screen shows the ? button, its orange at the bottom middle (nothing else there's orange)
++fn hint_shown(bottom: &[u8]) -> bool {
++    let [left, top, width, height] = HINT;
++    let orange = (top..top + height)
++        .flat_map(|y| (left..left + width).map(move |x| (y * WIDTH + x) * 4))
++        .filter(|&i| {
++            let (r, g, b) = (bottom[i], bottom[i + 1], bottom[i + 2]);
++            r > 220 && (110..200).contains(&g) && b < 90
++        })
++        .count();
++    orange >= 150
++}
++
++/// the ? button cut out, all but it see-through
++fn cut_hint(bottom: &[u8]) -> egui::ColorImage {
++    let [left, top, width, height] = HINT;
++    let mut pixels = Vec::with_capacity(width * height * 4);
++    for y in top..top + height {
++        for x in left..left + width {
++            let i = (y * WIDTH + x) * 4;
++            let (r, g, b) = (bottom[i], bottom[i + 1], bottom[i + 2]);
++            pixels.extend_from_slice(&[r, g, b, if hint_pixel((r, g, b)) { 255 } else { 0 }]);
++        }
++    }
++    egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels)
++}
++
++/// where the ? button goes on the top screen, left, top, width, height in console pixels, top_width its width
++pub fn hint_place(top_width: f32) -> [f32; 4] {
++    [top_width - HINT_SIZE - HINT_GAP, 240.0 - HINT_SIZE - HINT_GAP, HINT_SIZE, HINT_SIZE]
++}
 +
 +/// whether the bottom screen (320 by 240 RGBA, upright) shows a stage's START → GOAL bar: its yellow edge along
 +/// the middle, START's blue at the left and GOAL's red at the right
@@ -633,6 +1311,67 @@ index 0000000..b67bed1
 +    edge >= 92 && red >= 40 && blue >= 40
 +}
 +
++/// the console's top screen, at its own shape
++const TOP_WIDTH: usize = 400;
++
++/// whether the top screen (400 by 240 RGBA, upright) shows the pause menu's big PAUSE: white letters in a black
++/// outline across its middle, about a fifth of that box white and a third black. menus and stages never have both
++fn pause_screen(top: &[u8]) -> bool {
++    if top.len() < TOP_WIDTH * 240 * 4 {
++        return false;
++    }
++    let (mut white, mut black, mut all) = (0, 0, 0);
++    for y in 95..145 {
++        for x in 115..290 {
++            let i = (y * TOP_WIDTH + x) * 4;
++            let (low, high) = (top[i].min(top[i + 1]).min(top[i + 2]), top[i].max(top[i + 1]).max(top[i + 2]));
++            white += (low >= 235) as u32;
++            black += (high <= 40) as u32;
++            all += 1;
++        }
++    }
++    let (white, black) = (white as f32 / all as f32, black as f32 / all as f32);
++    (0.15..0.35).contains(&white) && (0.2..0.45).contains(&black)
++}
++
++/// a piece w/ its black see-through too, the bar's: the bottom screen's black band and edges behind it, the bar
++/// itself has none
++fn clear_black(mut piece: egui::ColorImage) -> egui::ColorImage {
++    for pixel in &mut piece.pixels {
++        if pixel.r().max(pixel.g()).max(pixel.b()) <= 24 {
++            *pixel = egui::Color32::TRANSPARENT;
++        }
++    }
++    piece
++}
++
++/// whether the bottom screen shows a title card's greyed bar: a pale yellow dash in the middle of it and an even grey
++/// below, where a stage has white
++fn card_screen(bottom: &[u8]) -> bool {
++    if bottom.len() < WIDTH * 240 * 4 {
++        return false;
++    }
++    let at = |x: usize, y: usize| {
++        let i = (y * WIDTH + x) * 4;
++        (bottom[i], bottom[i + 1], bottom[i + 2])
++    };
++    let pale = (80..104)
++        .flat_map(|y| (100..230).map(move |x| (x, y)))
++        .filter(|&(x, y)| {
++            let (r, g, b) = at(x, y);
++            r > 190 && g > 190 && (120..190).contains(&b)
++        })
++        .count();
++    let grey = (110..160)
++        .flat_map(|y| (20..300).map(move |x| (x, y)))
++        .filter(|&(x, y)| {
++            let (r, g, b) = at(x, y);
++            r.max(g).max(b) - r.min(g).min(b) <= 6 && (80..=140).contains(&r)
++        })
++        .count();
++    pale >= 150 && grey >= 50 * 280 * 9 / 10
++}
++
 +/// a piece of the bottom screen, its plain grey background see-through and the rest a little so
 +fn cut(bottom: &[u8], [left, top, width, height]: [usize; 4]) -> egui::ColorImage {
 +    let mut pixels = Vec::with_capacity(width * height * 4);
@@ -650,13 +1389,20 @@ index 0000000..b67bed1
 +}
 +
 +impl Hud {
-+    /// a look at the bottom screen, true when the top screen goes alone or stops
-+    pub fn update(&mut self, bottom: &[u8]) -> bool {
++    /// a look at the bottom screen, and the top one (read only out of a stage) for the pause menu, true when what
++    /// the screens show changes
++    pub fn update(&mut self, bottom: &[u8], top: impl FnOnce() -> Vec<u8>) -> bool {
 +        let stage = in_stage(bottom);
 +        if stage {
-+            self.pending = Some((cut(bottom, LIVES), cut(bottom, BAR)));
++            self.pending = Some((cut(bottom, LIVES), clear_black(cut(bottom, BAR))));
 +        }
-+        if stage == self.stage {
++        self.hint = stage && hint_shown(bottom);
++        if self.hint {
++            self.pending_hint = Some(cut_hint(bottom));
++        }
++        let card = !stage && card_screen(bottom);
++        let paused = !stage && !card && pause_screen(&top());
++        if (stage, card, paused) == (self.stage, self.card, self.paused) {
 +            self.against = 0;
 +            return false;
 +        }
@@ -665,9 +1411,26 @@ index 0000000..b67bed1
 +            return false;
 +        }
 +        self.against = 0;
-+        self.stage = stage;
-+        log::info!("sonic: {}", if stage { "in a stage, the top screen alone w/ the lives and the bar over it" } else { "out of the stage, both screens" });
++        (self.stage, self.card, self.paused) = (stage, card, paused);
++        log::info!(
++            "sonic: {}",
++            match (stage, card, paused) {
++                (true, ..) => "in a stage, the top screen alone w/ the lives and the bar over it",
++                (_, true, _) => "an act's title card, the top screen alone",
++                (.., true) => "paused, the pause menu over the top screen",
++                _ => "out of the stage, both screens",
++            }
++        );
 +        true
++    }
++
++    /// the screens' arrangement for what shows now, other the layout's own out of stages and the pause menu
++    pub fn layout(&self, other: zakuro_gpu::ScreenLayout) -> zakuro_gpu::ScreenLayout {
++        match (self.stage || self.card, self.paused) {
++            (true, _) => zakuro_gpu::ScreenLayout::TopOnly,
++            (false, true) => zakuro_gpu::ScreenLayout::BottomOverTop,
++            _ => other,
++        }
 +    }
 +
 +    /// leaves the stage, for another layout or game
@@ -694,6 +1457,12 @@ index 0000000..b67bed1
 +                }
 +            }
 +        }
++        if let Some(hint) = self.pending_hint.take() {
++            match &mut self.hint_texture {
++                Some(old) => old.set(hint, egui::TextureOptions::LINEAR),
++                None => self.hint_texture = Some(ctx.load_texture("sonic hint", hint, egui::TextureOptions::LINEAR)),
++            }
++        }
 +        let (Some(lives), Some(bar)) = (&self.lives, &self.bar) else { return };
 +        let scale = top.width() / top_width;
 +        let place = |x: f32, y: f32, width: f32, height: f32| {
@@ -706,6 +1475,10 @@ index 0000000..b67bed1
 +        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 +        painter.image(bar.id(), bar_at, uv, egui::Color32::WHITE);
 +        painter.image(lives.id(), lives_at, uv, egui::Color32::WHITE);
++        if let Some(hint) = self.hint_texture.as_ref().filter(|_| self.hint) {
++            let [x, y, width, height] = hint_place(top_width);
++            painter.image(hint.id(), place(x, y, width, height), uv, egui::Color32::WHITE);
++        }
 +    }
 +}
 +
@@ -759,13 +1532,103 @@ index 0000000..b67bed1
 +        let menu = vec![230u8; WIDTH * 240 * 4];
 +        assert!(!in_stage(&menu) && !in_stage(&[]));
 +        let mut hud = Hud::default();
-+        assert!(!hud.update(&stage) && !hud.stage);
-+        assert!(hud.update(&stage) && hud.stage);
++        let top = Vec::new;
++        assert!(!hud.update(&stage, top) && !hud.stage);
++        assert!(hud.update(&stage, top) && hud.stage);
 +        // one look at a menu (a frame of a fade, say) doesn't leave the stage
-+        assert!(!hud.update(&menu) && hud.stage);
-+        assert!(!hud.update(&stage) && hud.stage);
-+        assert!(!hud.update(&menu));
-+        assert!(hud.update(&menu) && !hud.stage);
++        assert!(!hud.update(&menu, top) && hud.stage);
++        assert!(!hud.update(&stage, top) && hud.stage);
++        assert!(!hud.update(&menu, top));
++        assert!(hud.update(&menu, top) && !hud.stage);
++    }
++
++    /// the top screen w/ PAUSE across its middle: rows of white letters in black, the rest the dimmed stage
++    fn pause_top() -> Vec<u8> {
++        let mut screen = vec![60u8; TOP_WIDTH * 240 * 4];
++        for y in 95..145 {
++            for x in 115..290 {
++                let i = (y * TOP_WIDTH + x) * 4;
++                let shade = match (x / 3) % 9 {
++                    0 | 1 => 255,
++                    2..=4 => 10,
++                    _ => 60,
++                };
++                screen[i..i + 3].fill(shade);
++            }
++        }
++        screen
++    }
++
++    #[test]
++    fn the_pause_menu_goes_over_the_top_screen() {
++        assert!(pause_screen(&pause_top()));
++        assert!(!pause_screen(&vec![255u8; TOP_WIDTH * 240 * 4]) && !pause_screen(&vec![0u8; TOP_WIDTH * 240 * 4]) && !pause_screen(&[]));
++        let (stage, menu) = (stage_screen(), vec![230u8; WIDTH * 240 * 4]);
++        let other = zakuro_gpu::ScreenLayout::LargeTop;
++        let mut hud = Hud::default();
++        hud.update(&stage, Vec::new);
++        hud.update(&stage, Vec::new);
++        assert_eq!(hud.layout(other), zakuro_gpu::ScreenLayout::TopOnly);
++        // START: the bar's gone and PAUSE is up, two looks and the menu goes over the top screen
++        assert!(!hud.update(&menu, pause_top));
++        assert!(hud.update(&menu, pause_top) && hud.paused && !hud.stage);
++        assert_eq!(hud.layout(other), zakuro_gpu::ScreenLayout::BottomOverTop);
++        // Stage Select: PAUSE goes, both screens as the layout has them
++        hud.update(&menu, Vec::new);
++        assert!(hud.update(&menu, Vec::new) && !hud.paused);
++        assert_eq!(hud.layout(other), other);
++        // a stage's frames never read the top screen
++        hud.update(&stage, || unreachable!());
++    }
++
++    /// the bottom screen during a title card: grey w/ the bar's dash pale yellow
++    fn card_bottom() -> Vec<u8> {
++        let mut screen = vec![0u8; WIDTH * 240 * 4];
++        for (i, pixel) in screen.chunks_mut(4).enumerate() {
++            let (x, y) = (i % WIDTH, i / WIDTH);
++            let colour = if (136..184).contains(&x) && (89..95).contains(&y) { [215, 215, 158] } else { [109, 109, 109] };
++            pixel[..3].copy_from_slice(&colour);
++        }
++        screen
++    }
++
++    #[test]
++    fn a_title_card_shows_the_top_screen_alone() {
++        assert!(card_screen(&card_bottom()) && !card_screen(&stage_screen()) && !card_screen(&vec![109u8; WIDTH * 240 * 4]));
++        let mut hud = Hud::default();
++        hud.update(&card_bottom(), || unreachable!());
++        assert!(hud.update(&card_bottom(), || unreachable!()) && hud.card && !hud.stage);
++        assert_eq!(hud.layout(zakuro_gpu::ScreenLayout::LargeTop), zakuro_gpu::ScreenLayout::TopOnly);
++    }
++
++    /// a stage's bottom screen w/ the ? button's orange
++    fn hint_bottom() -> Vec<u8> {
++        let mut screen = stage_screen();
++        for y in 175..230 {
++            for x in 130..185 {
++                let i = (y * WIDTH + x) * 4;
++                screen[i..i + 3].copy_from_slice(&[255, 150, 0]);
++            }
++        }
++        screen
++    }
++
++    #[test]
++    fn the_hint_button_is_cut_out_and_pressed_from_the_top_screen() {
++        assert!(hint_shown(&hint_bottom()) && !hint_shown(&stage_screen()));
++        let mut hud = Hud::default();
++        hud.update(&hint_bottom(), Vec::new);
++        assert!(hud.hint);
++        let piece = cut_hint(&hint_bottom());
++        assert_eq!(piece.size, [HINT[2], HINT[3]]);
++        let at = |x: usize, y: usize| piece.pixels[(y - HINT[1]) * HINT[2] + x - HINT[0]];
++        assert_eq!(at(157, 203).a(), 255);
++        // the red behind it's gone
++        assert!(!hint_pixel((255, 0, 0)) && !hint_pixel((0, 0, 0)) && !hint_pixel((220, 220, 220)));
++        let [x, y, width, height] = hint_place(400.0);
++        assert!(x + width <= 400.0 && y + height <= 240.0 && x > 300.0 && y > 150.0);
++        hud.update(&stage_screen(), Vec::new);
++        assert!(!hud.hint);
 +    }
 +
 +    #[test]
@@ -774,6 +1637,11 @@ index 0000000..b67bed1
 +        assert_eq!(piece.size, [320, 50]);
 +        let at = |x: usize, y: usize| piece.pixels[(y - BAR[1]) * 320 + x];
 +        assert_eq!(at(10, 70).a(), 0);
++        let mut black = stage_screen();
++        black[(80 * WIDTH + 1) * 4..(80 * WIDTH + 1) * 4 + 3].fill(0);
++        let cleared = clear_black(cut(&black, BAR));
++        assert_eq!(cleared.pixels[(80 - BAR[1]) * 320 + 1].a(), 0);
++        assert!(cleared.pixels[(88 - BAR[1]) * 320 + 100].a() > 200);
 +        assert!(at(100, 88).a() > 200);
 +    }
 +}

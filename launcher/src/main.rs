@@ -204,24 +204,38 @@ fn settings(appdata: &Path, ours: &Path, title: &str) -> Result<(), String> {
     let mut text = std::fs::read_to_string(&settings).unwrap_or_default();
     // the one-screen remaster layout, once, for those who still have the big top screen this set up b4 it existed
     let offered = ours.join("remaster-layout-offered");
+    // and the 16:9 widescreen top screen, once, for those who had the console's shape b4 it existed
+    let wide = ours.join("widescreen-offered");
     if text.contains(&section) {
-        if !offered.exists() && !zakuro_running() {
-            // in Sonic's own section, up to the next one
-            let start = text.find(&section).unwrap_or(0) + section.len();
-            let end = text[start..].find("\n[").map_or(text.len(), |i| start + i);
+        if zakuro_running() {
+            return Ok(());
+        }
+        // in Sonic's own section, up to the next one
+        let start = text.find(&section).unwrap_or(0) + section.len();
+        let end = text[start..].find("\n[").map_or(text.len(), |i| start + i);
+        let before = text.clone();
+        if !offered.exists() {
             let old = "layout = \"large_top\"";
             if let Some(at) = text[start..end].find(old).map(|i| start + i) {
                 text.replace_range(at..at + old.len(), "layout = \"remaster\"");
-                std::fs::write(&settings, &text).map_err(|e| e.to_string())?;
                 println!("Sonic set to the new one-screen remaster layout (F2 or Zakuro's menu change it).");
             }
-            let _ = std::fs::create_dir_all(ours);
-            let _ = std::fs::write(&offered, "");
         }
+        if !wide.exists() && !text[start..end].contains("top_shape") {
+            text.insert_str(start, "\ntop_shape = \"wide16x9\"");
+            println!("Sonic set to the new 16:9 widescreen (Zakuro's menu, Top screen shape, changes it).");
+        }
+        if text != before {
+            std::fs::write(&settings, &text).map_err(|e| e.to_string())?;
+        }
+        let _ = std::fs::create_dir_all(ours);
+        let _ = std::fs::write(&offered, "");
+        let _ = std::fs::write(&wide, "");
         return Ok(());
     }
     let _ = std::fs::create_dir_all(ours);
     let _ = std::fs::write(&offered, "");
+    let _ = std::fs::write(&wide, "");
     if zakuro_running() {
         println!("Zakuro is open, so Sonic's settings weren't added. Close it and run this again for them.");
         return Ok(());
@@ -230,11 +244,11 @@ fn settings(appdata: &Path, ours: &Path, title: &str) -> Result<(), String> {
         text.push('\n');
     }
     text.push_str(&format!(
-        "\n{section}\nresolution = 3\nlanguage = \"english\"\nlayout = \"remaster\"\n"
+        "\n{section}\nresolution = 3\nlanguage = \"english\"\nlayout = \"remaster\"\ntop_shape = \"wide16x9\"\n"
     ));
     let _ = std::fs::create_dir_all(settings.parent().unwrap());
     std::fs::write(&settings, text).map_err(|e| e.to_string())?;
-    println!("Sonic set to: one screen (remaster) layout, 3x resolution, English.");
+    println!("Sonic set to: one screen (remaster) layout, 16:9 widescreen, 3x resolution, English.");
     Ok(())
 }
 
@@ -294,16 +308,25 @@ mod remaster_tests {
         let (appdata, ours) = (root.join("appdata"), root.join("ours"));
         let file = appdata.join("zakuro").join("settings.toml");
         settings(&appdata, &ours, "0004000000062200").unwrap();
-        assert!(std::fs::read_to_string(&file).unwrap().contains("layout = \"remaster\""));
+        let fresh = std::fs::read_to_string(&file).unwrap();
+        assert!(fresh.contains("layout = \"remaster\"") && fresh.contains("top_shape = \"wide16x9\""));
         // an earlier version's large_top, re-saved by Zakuro w/ another game's section after it
         let _ = std::fs::remove_file(ours.join("remaster-layout-offered"));
+        let _ = std::fs::remove_file(ours.join("widescreen-offered"));
         let old = "layout = \"stacked\"\n\n[per_game.0004000000062200]\nlayout = \"large_top\"\nresolution = 3\n\n[per_game.1]\nlayout = \"large_top\"\n";
         std::fs::write(&file, old).unwrap();
         settings(&appdata, &ours, "0004000000062200").unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(text.matches("remaster").count(), 1);
+        assert_eq!(text.matches("top_shape = \"wide16x9\"").count(), 1);
+        assert!(text.contains("[per_game.0004000000062200]\ntop_shape = \"wide16x9\"\nlayout"));
         assert!(text.ends_with("[per_game.1]\nlayout = \"large_top\"\n"));
-        // the player picks large_top again: it stays
+        // the player picks large_top and the console's shape again: they stay
+        let picked = old.replace("[per_game.0004000000062200]\n", "[per_game.0004000000062200]\ntop_shape = \"console\"\n");
+        std::fs::write(&file, &picked).unwrap();
+        settings(&appdata, &ours, "0004000000062200").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), picked);
+        // one who removed the line after the offer isn't asked again
         std::fs::write(&file, old).unwrap();
         settings(&appdata, &ours, "0004000000062200").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), old);

@@ -38,7 +38,7 @@ index c1278b1..0841051 100644
  the working directory or where saves live, for titles that render text with it.
  ";
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..ad687ea 100644
+index 301e984..fa7fc88 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -15,6 +15,8 @@ mod pro_controller;
@@ -104,7 +104,7 @@ index 301e984..ad687ea 100644
          fast_forwarding: false,
          focused: true,
          next_shown: Instant::now(),
-@@ -202,6 +243,29 @@ fn show_folder(folder: &Path) {
+@@ -202,6 +243,33 @@ fn show_folder(folder: &Path) {
  }
  
  /// the system's place for a program's data
@@ -116,6 +116,7 @@ index 301e984..ad687ea 100644
 +        #[link(name = "kernel32")]
 +        extern "system" {
 +            fn GetStdHandle(which: u32) -> isize;
++            fn GetFileType(handle: isize) -> u32;
 +            fn AttachConsole(process: u32) -> i32;
 +        }
 +        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
@@ -123,8 +124,11 @@ index 301e984..ad687ea 100644
 +        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
 +        // SAFETY: both only read or set up this process' standard handles
 +        unsafe {
-+            let none = |handle: isize| handle == 0 || handle == -1;
-+            if none(GetStdHandle(STD_OUTPUT_HANDLE)) && none(GetStdHandle(STD_ERROR_HANDLE)) {
++            // no handles (started from a terminal), or the console's own handed down (a console program running this
++            // and showing its messages): joined to that console. a pipe or a file is left as it is
++            const FILE_TYPE_CHAR: u32 = 2;
++            let console = |handle: isize| handle == 0 || handle == -1 || GetFileType(handle) == FILE_TYPE_CHAR;
++            if console(GetStdHandle(STD_OUTPUT_HANDLE)) && console(GetStdHandle(STD_ERROR_HANDLE)) {
 +                AttachConsole(ATTACH_PARENT_PROCESS);
 +            }
 +        }
@@ -134,7 +138,7 @@ index 301e984..ad687ea 100644
  fn default_data_dir() -> Option<PathBuf> {
      let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
      let dir = if cfg!(windows) {
-@@ -443,6 +507,10 @@ struct App {
+@@ -443,6 +511,10 @@ struct App {
      paused: bool,
      /// Tab is held down, for fast forward
      fast_forward_key: bool,
@@ -145,7 +149,7 @@ index 301e984..ad687ea 100644
      /// whether the window is in front, for --focus-pad
      focused: bool,
      /// the game runs as fast as it can, its sound left out
-@@ -547,7 +615,7 @@ impl ApplicationHandler for App {
+@@ -547,7 +619,7 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -154,7 +158,7 @@ index 301e984..ad687ea 100644
                  backend.set_orientation(self.orientation.screen_orientation());
                  backend.set_top_width(self.active.top_shape.width());
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -847,6 +915,18 @@ impl App {
+@@ -847,6 +919,18 @@ impl App {
              // fast forward while it's held
              self.fast_forward_key = pressed && self.game.is_some();
          }
@@ -173,7 +177,7 @@ index 301e984..ad687ea 100644
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
-@@ -858,7 +938,8 @@ impl App {
+@@ -858,7 +942,8 @@ impl App {
                      self.paused = !self.paused;
                      log::info!("{}", if self.paused { "paused" } else { "resumed" });
                  }
@@ -183,7 +187,7 @@ index 301e984..ad687ea 100644
                  KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
-@@ -904,7 +985,7 @@ impl App {
+@@ -904,7 +989,7 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -192,7 +196,7 @@ index 301e984..ad687ea 100644
          // w/ the top screen alone there's nothing to touch
          let Some(bottom) = bottom else {
              self.keyboard.touch(None);
-@@ -1036,6 +1117,14 @@ impl App {
+@@ -1036,6 +1121,14 @@ impl App {
          }
      }
  
@@ -207,7 +211,7 @@ index 301e984..ad687ea 100644
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
          if let Some(backend) = &mut self.backend {
-@@ -1049,8 +1138,12 @@ impl App {
+@@ -1049,8 +1142,12 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -221,7 +225,7 @@ index 301e984..ad687ea 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1066,7 +1159,12 @@ impl App {
+@@ -1066,7 +1163,12 @@ impl App {
  
      /// the window size that fits the screens at the chosen scale
      fn window_size(&self) -> winit::dpi::Size {
@@ -235,7 +239,7 @@ index 301e984..ad687ea 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
-@@ -1357,7 +1455,9 @@ impl App {
+@@ -1357,7 +1459,9 @@ impl App {
          let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
          let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
@@ -246,7 +250,7 @@ index 301e984..ad687ea 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1450,12 +1550,30 @@ impl App {
+@@ -1450,12 +1554,30 @@ impl App {
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
              None => self.gamepads.apply(self.keyboard.state()),
          };
@@ -277,7 +281,7 @@ index 301e984..ad687ea 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1700,12 +1818,25 @@ impl App {
+@@ -1700,12 +1822,25 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });

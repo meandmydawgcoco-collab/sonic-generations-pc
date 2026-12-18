@@ -38,7 +38,7 @@ index c1278b1..0841051 100644
  the working directory or where saves live, for titles that render text with it.
  ";
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..6faebd6 100644
+index 301e984..15abaee 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -15,6 +15,8 @@ mod pro_controller;
@@ -94,24 +94,36 @@ index 301e984..6faebd6 100644
  
      let options = match cli::parse() {
          Ok(options) => options,
-@@ -130,6 +168,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -130,6 +168,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          spent: Spent::default(),
          paused: false,
          fast_forward_key: false,
 +        sonic: sonic::Extras::default(),
++        sonic_hud: sonic::Hud::default(),
          fast_forwarding: false,
          focused: true,
          next_shown: Instant::now(),
-@@ -443,6 +482,8 @@ struct App {
+@@ -443,6 +483,10 @@ struct App {
      paused: bool,
      /// Tab is held down, for fast forward
      fast_forward_key: bool,
 +    /// Sonic Generations' extras: intro skip, instant restart, speedrun timer
 +    sonic: sonic::Extras,
++    /// Sonic Generations' one-screen remaster layout, the stage's info off the bottom screen
++    sonic_hud: sonic::Hud,
      /// whether the window is in front, for --focus-pad
      focused: bool,
      /// the game runs as fast as it can, its sound left out
-@@ -847,6 +888,18 @@ impl App {
+@@ -547,7 +591,7 @@ impl ApplicationHandler for App {
+         match backend {
+             Ok((window, mut backend)) => {
+                 log::info!("presenting with the {} backend", backend.name());
+-                backend.set_layout(self.layout.screens());
++                backend.set_layout(self.shown());
+                 backend.set_orientation(self.orientation.screen_orientation());
+                 backend.set_top_width(self.active.top_shape.width());
+                 backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
+@@ -847,6 +891,18 @@ impl App {
              // fast forward while it's held
              self.fast_forward_key = pressed && self.game.is_some();
          }
@@ -130,7 +142,7 @@ index 301e984..6faebd6 100644
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
-@@ -858,7 +911,8 @@ impl App {
+@@ -858,7 +914,8 @@ impl App {
                      self.paused = !self.paused;
                      log::info!("{}", if self.paused { "paused" } else { "resumed" });
                  }
@@ -140,7 +152,59 @@ index 301e984..6faebd6 100644
                  KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
-@@ -1357,7 +1411,9 @@ impl App {
+@@ -904,7 +961,7 @@ impl App {
+     fn touch(&mut self) {
+         let Some(window) = &self.window else { return };
+         let size = window.inner_size();
+-        let (_, bottom) = layout(size.width, size.height, self.layout.screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
++        let (_, bottom) = layout(size.width, size.height, self.shown(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
+         // w/ the top screen alone there's nothing to touch
+         let Some(bottom) = bottom else {
+             self.keyboard.touch(None);
+@@ -1036,6 +1093,14 @@ impl App {
+         }
+     }
+ 
++    /// the screens as they show now: the remaster layout's top screen alone in a Sonic stage
++    fn shown(&self) -> zakuro_gpu::ScreenLayout {
++        match self.layout == settings::Screens::Remaster && self.sonic_hud.stage {
++            true => zakuro_gpu::ScreenLayout::TopOnly,
++            false => self.layout.screens(),
++        }
++    }
++
+     /// puts the screens' arrangement and the window scale to use, sizing the window to them
+     fn apply_layout(&mut self) {
+         if let Some(backend) = &mut self.backend {
+@@ -1049,8 +1114,12 @@ impl App {
+             self.layout = self.active.layout;
+             self.orientation = self.active.orientation;
+             self.top_shape = self.active.top_shape;
++            if self.layout != settings::Screens::Remaster {
++                self.sonic_hud.reset();
++            }
++            let shown = self.shown();
+             if let Some(backend) = &mut self.backend {
+-                backend.set_layout(self.layout.screens());
++                backend.set_layout(shown);
+                 backend.set_orientation(self.orientation.screen_orientation());
+             }
+             // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
+@@ -1066,7 +1135,12 @@ impl App {
+ 
+     /// the window size that fits the screens at the chosen scale
+     fn window_size(&self) -> winit::dpi::Size {
+-        let (width, height) = self.layout.screens().size(self.top_shape.width());
++        // the remaster layout's window fits the top screen, which shows alone most of the time
++        let screens = match self.layout {
++            settings::Screens::Remaster => zakuro_gpu::ScreenLayout::TopOnly,
++            layout => layout.screens(),
++        };
++        let (width, height) = screens.size(self.top_shape.width());
+         let (width, height) = match self.orientation.screen_orientation().is_portrait() {
+             true => (height, width),
+             false => (width, height)
+@@ -1357,7 +1431,9 @@ impl App {
          let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
          let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
@@ -151,7 +215,7 @@ index 301e984..6faebd6 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1450,6 +1506,10 @@ impl App {
+@@ -1450,12 +1526,30 @@ impl App {
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
              None => self.gamepads.apply(self.keyboard.state()),
          };
@@ -162,15 +226,53 @@ index 301e984..6faebd6 100644
          game.frame += 1;
          if let Some(recorder) = &mut game.recorder {
              recorder.record(input);
-@@ -1700,7 +1760,7 @@ impl App {
+         }
+         game.system.set_input(input);
+         let outcome = game.system.run_frame();
++        // the remaster layout looks at the bottom screen every 4 frames: a stage shows the top screen alone
++        let sonic_title = game.system.title.as_ref().is_some_and(|title| sonic::is_sonic(Some(title.program_id())));
++        if sonic_title && self.layout == settings::Screens::Remaster && game.frame % 4 == 0 {
++            let bottom = game.system.read_screen(Screen::Bottom);
++            if self.sonic_hud.update(&bottom) {
++                let shown = match self.sonic_hud.stage {
++                    true => zakuro_gpu::ScreenLayout::TopOnly,
++                    false => self.layout.screens(),
++                };
++                if let Some(backend) = &mut self.backend {
++                    backend.set_layout(shown);
++                }
++            }
++        }
+         // the overlay reads the game the program was built on, not another one its library opened
+         let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
+         if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
+@@ -1700,12 +1794,25 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
 -        let corner = self.overlay_corner.clone().filter(|_| game.is_some());
 +        let corner = self.overlay_corner.clone().or_else(|| self.sonic.timer()).filter(|_| game.is_some());
++        // the remaster layout's lives and bar go over the top screen, in the window's points
++        let remaster = self.layout == settings::Screens::Remaster && self.sonic_hud.stage && !self.orientation.screen_orientation().is_portrait();
++        let hud_top = remaster.then(|| {
++            let size = window.inner_size();
++            let (top, _) = layout(size.width, size.height, zakuro_gpu::ScreenLayout::TopOnly, self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
++            let points = window.scale_factor() as f32;
++            top.map(|top| egui::Rect::from_min_size(egui::pos2(top.x / points, top.y / points), egui::vec2(top.width / points, top.height / points)))
++        }).flatten();
++        let top_width = self.top_shape.width();
++        let hud = &mut self.sonic_hud;
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
+             match &game {
+                 Some((name, fps, recompiled)) => {
++                    if let Some(top) = hud_top {
++                        hud.draw(ui.ctx(), top, top_width);
++                    }
+                     actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref()));
+                     if let Some(text) = &corner {
+                         menus::corner(ui.ctx(), text);
 diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
 new file mode 100644
 index 0000000..0c6b2a1
@@ -311,10 +413,42 @@ index 6d8b6b7..4b99572 100644
  #[allow(clippy::too_many_arguments)]
  fn recompile(
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..5ce6242 100644
+index 5f8d429..f4a3134 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
-@@ -566,6 +566,8 @@ pub struct Settings {
+@@ -26,10 +26,13 @@ pub enum Screens {
+     TopOnly,
+     BottomOnly,
+     LargeTop,
++    /// Sonic Generations' remaster layout: the top screen alone in stages, its bottom screen's info drawn over it,
++    /// the big top screen w/ a small bottom one anywhere else (other games get that all the time)
++    Remaster,
+ }
+ 
+ impl Screens {
+-    pub const ALL: [Screens; 5] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly];
++    pub const ALL: [Screens; 6] = [Screens::Remaster, Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly];
+ 
+     pub fn name(self) -> &'static str {
+         match self {
+@@ -38,6 +41,7 @@ impl Screens {
+             Screens::TopOnly => "Top screen only",
+             Screens::BottomOnly => "Bottom screen only",
+             Screens::LargeTop => "Big top screen, small bottom one",
++            Screens::Remaster => "One screen (remaster)",
+         }
+     }
+ 
+@@ -47,7 +51,7 @@ impl Screens {
+             Screens::SideBySide => ScreenLayout::SideBySide,
+             Screens::TopOnly => ScreenLayout::TopOnly,
+             Screens::BottomOnly => ScreenLayout::BottomOnly,
+-            Screens::LargeTop => ScreenLayout::LargeTop,
++            Screens::LargeTop | Screens::Remaster => ScreenLayout::LargeTop,
+         }
+     }
+ 
+@@ -566,6 +570,8 @@ pub struct Settings {
      pub volume: f32,
      pub mute: bool,
      pub show_fps: bool,
@@ -323,7 +457,7 @@ index 5f8d429..5ce6242 100644
      /// a picture behind the library
      pub background: Option<PathBuf>,
      /// how much of it shows, 0 to 1
-@@ -616,6 +618,7 @@ impl Default for Settings {
+@@ -616,6 +622,7 @@ impl Default for Settings {
              volume: 1.0,
              mute: false,
              show_fps: false,
@@ -333,10 +467,10 @@ index 5f8d429..5ce6242 100644
              keys: Keys::default(),
 diff --git a/crates/zakuro/src/sonic.rs b/crates/zakuro/src/sonic.rs
 new file mode 100644
-index 0000000..a689daf
+index 0000000..b67bed1
 --- /dev/null
 +++ b/crates/zakuro/src/sonic.rs
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,259 @@
 +//! Sonic Generations (3DS) extras, on only for its titles: the intro logos skipped (run at full speed, muted),
 +//! an instant stage restart key (the pause menu's own Restart, pressed for the player), and a speedrun timer
 +//! in the corner. Nothing here reads or writes the game's memory: it only presses the game's own buttons.
@@ -410,6 +544,124 @@ index 0000000..a689daf
 +    }
 +}
 +
++/// the one-screen remaster layout's look at the bottom screen: in a stage it holds the lives counter and the START → GOAL
++/// bar, which get drawn small over the top screen's top edge while the top screen shows alone. menus, the pause menu
++/// (it's on the bottom screen), bosses and anything else without the bar keep both screens
++#[derive(Default)]
++pub struct Hud {
++    /// in a stage, the top screen alone
++    pub stage: bool,
++    /// looks in a row that disagreed w/ stage, it changes after two (8 frames)
++    against: u8,
++    /// the bottom screen's pieces, cut out and w/ its grey made see-through, waiting to be textures
++    pending: Option<(egui::ColorImage, egui::ColorImage)>,
++    lives: Option<egui::TextureHandle>,
++    bar: Option<egui::TextureHandle>,
++}
++
++/// the console's bottom screen
++const WIDTH: usize = 320;
++/// the lives counter on it, left, top, width, height
++const LIVES: [usize; 4] = [127, 38, 67, 23];
++/// the START → GOAL bar, Sonic's head on it included
++const BAR: [usize; 4] = [0, 64, 320, 50];
++
++/// whether the bottom screen (320 by 240 RGBA, upright) shows a stage's START → GOAL bar: its yellow edge along
++/// the middle, START's blue at the left and GOAL's red at the right
++pub fn in_stage(bottom: &[u8]) -> bool {
++    if bottom.len() < WIDTH * 240 * 4 {
++        return false;
++    }
++    let at = |x: usize, y: usize| {
++        let i = (y * WIDTH + x) * 4;
++        (bottom[i], bottom[i + 1], bottom[i + 2])
++    };
++    let yellow = (|(r, g, b): (u8, u8, u8)| r > 200 && g > 170 && b < 120) as fn(_) -> bool;
++    let edge = [87, 88, 89, 95, 96, 97].iter().map(|&y| (72..256).filter(|&x| yellow(at(x, y))).count()).max().unwrap_or(0);
++    let count = |xs: std::ops::Range<usize>, test: &dyn Fn((u8, u8, u8)) -> bool| {
++        xs.flat_map(|x| (82..100).map(move |y| (x, y))).filter(|&(x, y)| test(at(x, y))).count()
++    };
++    let red = count(262..316, &|(r, g, b)| r > 180 && g < 90 && b < 90);
++    let blue = count(4..60, &|(r, _, b)| b > 180 && r < 140);
++    edge >= 92 && red >= 40 && blue >= 40
++}
++
++/// a piece of the bottom screen, its plain grey background see-through and the rest a little so
++fn cut(bottom: &[u8], [left, top, width, height]: [usize; 4]) -> egui::ColorImage {
++    let mut pixels = Vec::with_capacity(width * height * 4);
++    for y in top..top + height {
++        for x in left..left + width {
++            let i = (y * WIDTH + x) * 4;
++            let (r, g, b) = (bottom[i], bottom[i + 1], bottom[i + 2]);
++            let (high, low) = (r.max(g).max(b), r.min(g).min(b));
++            // the background's a grey of about 225 to 242, the bar's own white is 250 and up
++            let grey = high - low <= 8 && (200..=247).contains(&high);
++            pixels.extend_from_slice(&[r, g, b, if grey { 0 } else { 235 }]);
++        }
++    }
++    egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels)
++}
++
++impl Hud {
++    /// a look at the bottom screen, true when the top screen goes alone or stops
++    pub fn update(&mut self, bottom: &[u8]) -> bool {
++        let stage = in_stage(bottom);
++        if stage {
++            self.pending = Some((cut(bottom, LIVES), cut(bottom, BAR)));
++        }
++        if stage == self.stage {
++            self.against = 0;
++            return false;
++        }
++        self.against += 1;
++        if self.against < 2 {
++            return false;
++        }
++        self.against = 0;
++        self.stage = stage;
++        log::info!("sonic: {}", if stage { "in a stage, the top screen alone w/ the lives and the bar over it" } else { "out of the stage, both screens" });
++        true
++    }
++
++    /// leaves the stage, for another layout or game
++    pub fn reset(&mut self) {
++        *self = Hud::default();
++    }
++
++    /// draws the lives at the top right and the bar at the top, a bit right of the middle (the game's timer and rings
++    /// are at the top left), over the top screen at top (points, the window's), top_width its width in console pixels
++    pub fn draw(&mut self, ctx: &egui::Context, top: egui::Rect, top_width: f32) {
++        if !self.stage {
++            return;
++        }
++        if let Some((lives, bar)) = self.pending.take() {
++            let options = egui::TextureOptions::LINEAR;
++            match (&mut self.lives, &mut self.bar) {
++                (Some(old_lives), Some(old_bar)) => {
++                    old_lives.set(lives, options);
++                    old_bar.set(bar, options);
++                }
++                _ => {
++                    self.lives = Some(ctx.load_texture("sonic lives", lives, options));
++                    self.bar = Some(ctx.load_texture("sonic bar", bar, options));
++                }
++            }
++        }
++        let (Some(lives), Some(bar)) = (&self.lives, &self.bar) else { return };
++        let scale = top.width() / top_width;
++        let place = |x: f32, y: f32, width: f32, height: f32| {
++            egui::Rect::from_min_size(top.min + egui::vec2(x * scale, y * scale), egui::vec2(width * scale, height * scale))
++        };
++        let (bar_width, lives_width) = (168.0, 50.0);
++        let bar_at = place(top_width / 2.0 - bar_width / 2.0 + 20.0, 1.0, bar_width, bar_width * BAR[3] as f32 / BAR[2] as f32);
++        let lives_at = place(top_width - lives_width - 4.0, 5.0, lives_width, lives_width * LIVES[3] as f32 / LIVES[2] as f32);
++        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("sonic hud")));
++        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
++        painter.image(bar.id(), bar_at, uv, egui::Color32::WHITE);
++        painter.image(lives.id(), lives_at, uv, egui::Color32::WHITE);
++    }
++}
++
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
@@ -433,5 +685,48 @@ index 0000000..a689daf
 +        assert!(!extras.skipping_intro(INTRO_FRAMES, true));
 +        assert!(!extras.skipping_intro(10, false));
 +        assert!(is_sonic(Some(0x0004_0000_0006_2300)) && !is_sonic(Some(1)) && !is_sonic(None));
++    }
++
++    /// a stage's bottom screen, drawn like the game's: grey, the bar's yellow edges, START blue, GOAL red
++    fn stage_screen() -> Vec<u8> {
++        let mut screen = vec![230u8; WIDTH * 240 * 4];
++        let mut paint = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, rgb: [u8; 3]| {
++            for y in ys {
++                for x in xs.clone() {
++                    let i = (y * WIDTH + x) * 4;
++                    screen[i..i + 3].copy_from_slice(&rgb);
++                }
++            }
++        };
++        paint(60..262, 88..89, [255, 230, 0]);
++        paint(60..262, 96..97, [255, 230, 0]);
++        paint(4..60, 84..98, [40, 90, 240]);
++        paint(262..316, 84..98, [230, 30, 30]);
++        screen
++    }
++
++    #[test]
++    fn the_bar_means_a_stage_and_two_looks_change_it() {
++        let stage = stage_screen();
++        assert!(in_stage(&stage));
++        let menu = vec![230u8; WIDTH * 240 * 4];
++        assert!(!in_stage(&menu) && !in_stage(&[]));
++        let mut hud = Hud::default();
++        assert!(!hud.update(&stage) && !hud.stage);
++        assert!(hud.update(&stage) && hud.stage);
++        // one look at a menu (a frame of a fade, say) doesn't leave the stage
++        assert!(!hud.update(&menu) && hud.stage);
++        assert!(!hud.update(&stage) && hud.stage);
++        assert!(!hud.update(&menu));
++        assert!(hud.update(&menu) && !hud.stage);
++    }
++
++    #[test]
++    fn the_grey_goes_see_through_the_bar_stays() {
++        let piece = cut(&stage_screen(), BAR);
++        assert_eq!(piece.size, [320, 50]);
++        let at = |x: usize, y: usize| piece.pixels[(y - BAR[1]) * 320 + x];
++        assert_eq!(at(10, 70).a(), 0);
++        assert!(at(100, 88).a() > 200);
 +    }
 +}

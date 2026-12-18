@@ -12,7 +12,8 @@ that wasn't.
 | Skip intro logos | the SEGA / Sonic Team logos run at full speed, muted (about a second instead of 13) | `skip_intro_logos = true` in Zakuro's `settings.toml` |
 | Instant stage restart | presses the pause menu's own Restart for you | **R** (keyboard) |
 | Speedrun timer | real-time timer in the corner; restarts with the stage when R is pressed | **F6** on/off |
-| Screen layouts | top over bottom, side by side, big top + small bottom, top only, bottom only | **F2** or F9 cycles, F10 swaps |
+| One-screen remaster layout (the default) | in stages the top screen shows alone, with the bottom screen's lives counter and START → GOAL bar drawn small along its top edge; menus, the pause menu and anything else on the touch screen bring both screens back by themselves | **F2** or the Screens setting |
+| Screen layouts | one screen (remaster), top over bottom, side by side, big top + small bottom, top only, bottom only | **F2** or F9 cycles, F10 swaps |
 | Internal resolution 1x-8x | the 3D drawn at a multiple of the 3DS's resolution (3x by default) | Esc menu |
 | Smooth / Sharp / Pixels filters | how the picture is scaled | Esc menu |
 | 60 fps feel for 30 fps scenes | frame interpolation (draws a frame between two of the game's) | Esc menu |
@@ -47,7 +48,6 @@ only once it works in the game.
 | Wisp hook API for mods | find Wisp activation |
 | Bloom presets, colour grading LUTs, colourblind filters | new shader passes in the presenter |
 | External soundtrack replacement (`music/`) | find the music stream IDs |
-| One-screen remaster layout (bottom screen info drawn over the top screen) | read the stage progress, rings and prompts from memory |
 | Separate window for each screen (two monitors) | a second window in Zakuro |
 | In-game settings overlay with [Live] / [Restart Required] badges | for the new game settings above, once they exist |
 | Crash minidumps | Zakuro already writes a crash report; .dmp files are to come |

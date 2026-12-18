@@ -62,7 +62,7 @@ fn run() -> Result<(), String> {
         let _ = std::fs::write(&marker, &pair);
     }
 
-    settings(&appdata, &title)?;
+    settings(&appdata, &ours, &title)?;
     backup_saves(&appdata, &ours, &title);
 
     println!("Starting the game...");
@@ -198,13 +198,30 @@ fn move_to_portable(portable: &Path) {
 }
 
 /// Sonic's own settings, added once and left alone after, so changes made in Zakuro's menu stay
-fn settings(appdata: &Path, title: &str) -> Result<(), String> {
+fn settings(appdata: &Path, ours: &Path, title: &str) -> Result<(), String> {
     let settings = appdata.join("zakuro").join("settings.toml");
     let section = format!("[per_game.{title}]");
     let mut text = std::fs::read_to_string(&settings).unwrap_or_default();
+    // the one-screen remaster layout, once, for those who still have the big top screen this set up b4 it existed
+    let offered = ours.join("remaster-layout-offered");
     if text.contains(&section) {
+        if !offered.exists() && !zakuro_running() {
+            // in Sonic's own section, up to the next one
+            let start = text.find(&section).unwrap_or(0) + section.len();
+            let end = text[start..].find("\n[").map_or(text.len(), |i| start + i);
+            let old = "layout = \"large_top\"";
+            if let Some(at) = text[start..end].find(old).map(|i| start + i) {
+                text.replace_range(at..at + old.len(), "layout = \"remaster\"");
+                std::fs::write(&settings, &text).map_err(|e| e.to_string())?;
+                println!("Sonic set to the new one-screen remaster layout (F2 or Zakuro's menu change it).");
+            }
+            let _ = std::fs::create_dir_all(ours);
+            let _ = std::fs::write(&offered, "");
+        }
         return Ok(());
     }
+    let _ = std::fs::create_dir_all(ours);
+    let _ = std::fs::write(&offered, "");
     if zakuro_running() {
         println!("Zakuro is open, so Sonic's settings weren't added. Close it and run this again for them.");
         return Ok(());
@@ -213,11 +230,11 @@ fn settings(appdata: &Path, title: &str) -> Result<(), String> {
         text.push('\n');
     }
     text.push_str(&format!(
-        "\n{section}\nresolution = 3\nlanguage = \"english\"\nlayout = \"large_top\"\n"
+        "\n{section}\nresolution = 3\nlanguage = \"english\"\nlayout = \"remaster\"\n"
     ));
     let _ = std::fs::create_dir_all(settings.parent().unwrap());
     std::fs::write(&settings, text).map_err(|e| e.to_string())?;
-    println!("Sonic set to: big top screen with the touch screen beside it, 3x resolution, English.");
+    println!("Sonic set to: one screen (remaster) layout, 3x resolution, English.");
     Ok(())
 }
 
@@ -264,4 +281,32 @@ fn pause() {
     print!("Press Enter to close.");
     let _ = std::io::stdout().flush();
     let _ = std::io::stdin().read_line(&mut String::new());
+}
+
+#[cfg(test)]
+mod remaster_tests {
+    use super::*;
+
+    #[test]
+    fn new_players_get_remaster_old_large_top_moves_once() {
+        let root = std::env::temp_dir().join(format!("sonic-launcher-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (appdata, ours) = (root.join("appdata"), root.join("ours"));
+        let file = appdata.join("zakuro").join("settings.toml");
+        settings(&appdata, &ours, "0004000000062200").unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("layout = \"remaster\""));
+        // an earlier version's large_top, re-saved by Zakuro w/ another game's section after it
+        let _ = std::fs::remove_file(ours.join("remaster-layout-offered"));
+        let old = "layout = \"stacked\"\n\n[per_game.0004000000062200]\nlayout = \"large_top\"\nresolution = 3\n\n[per_game.1]\nlayout = \"large_top\"\n";
+        std::fs::write(&file, old).unwrap();
+        settings(&appdata, &ours, "0004000000062200").unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.matches("remaster").count(), 1);
+        assert!(text.ends_with("[per_game.1]\nlayout = \"large_top\"\n"));
+        // the player picks large_top again: it stays
+        std::fs::write(&file, old).unwrap();
+        settings(&appdata, &ours, "0004000000062200").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

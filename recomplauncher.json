@@ -34,7 +34,7 @@
       "id": "main",
       "format": "toml",
       "file": [{ "path": "{data}/zakuro/settings.toml" }],
-      "new": { "resolution": "3", "layout": "\"large_top\"", "language": "\"english\"", "skip_intro_logos": "true" }
+      "new": { "resolution": "3", "layout": "\"remaster\"", "language": "\"english\"", "skip_intro_logos": "true" }
     }
   ],
   "settings": [
@@ -54,14 +54,15 @@
     },
     {
       "id": "layout", "label": "Screens", "group": "Graphics",
-      "help": "How the two 3DS screens are arranged. F2 changes it while playing.",
+      "help": "How the two 3DS screens are arranged. One screen (remaster) shows the top screen alone in stages, with the lives and the START to GOAL bar over it, and both screens in menus. F2 changes it while playing.",
       "choices": [
+        { "label": "One screen (remaster)", "set": { "layout": "\"remaster\"" } },
         { "label": "Big top, small bottom", "set": { "layout": "\"large_top\"" } },
         { "label": "Top over bottom", "set": { "layout": "\"stacked\"" } },
         { "label": "Side by side", "set": { "layout": "\"side_by_side\"" } },
         { "label": "Top screen only", "set": { "layout": "\"top_only\"" } }
       ],
-      "defaults": { "layout": "\"large_top\"" }
+      "defaults": { "layout": "\"remaster\"" }
     },
     {
       "id": "shape", "label": "Top Screen Shape", "group": "Graphics",

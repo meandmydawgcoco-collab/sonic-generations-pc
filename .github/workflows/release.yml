@@ -60,8 +60,9 @@ jobs:
         run: |
           Expand-Archive dist\SonicGenerationsPC-v${{ steps.version.outputs.version }}-Windows-x64.zip try
           $env:RUST_LOG = 'info'
-          .\try\zakuro.exe --test-pattern --headless 1 --mute
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # zakuro.exe is a window program, PowerShell waits for it and reads its exit code only thru Start-Process
+          $run = Start-Process -FilePath .\try\zakuro.exe -ArgumentList '--test-pattern', '--headless', '1', '--mute' -NoNewWindow -Wait -PassThru
+          if ($run.ExitCode -ne 0) { exit 1 }
           # only programs, the manifest and text in the zip
           $bad = Get-ChildItem -Recurse try | Where-Object { -not $_.PSIsContainer -and $_.Extension -notin '.exe', '.json', '.txt' }
           if ($bad) { $bad | ForEach-Object { Write-Host "::error::unexpected file $($_.Name)" }; exit 1 }

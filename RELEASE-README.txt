@@ -12,7 +12,7 @@ dumped from your own 3DS with GodMode9.
 
 Controls: a controller works like the 3DS's buttons.
   Keyboard: arrows = d-pad, X/Z = A/B, S/A = X/Y, Q/W = L/R,
-            Enter = Start, Backspace = Select, mouse = touch screen
+            Enter = Start, Backspace = Select, mouse or a PC touch screen = 3DS touch screen
   Esc ........ Zakuro's menu (settings, controls, save states)
   F5 / F8 .... save state / load state
   R .......... restart the stage

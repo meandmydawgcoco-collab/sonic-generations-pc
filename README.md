@@ -83,7 +83,7 @@ On the keyboard:
 | Q / W | L / R |
 | Enter / Backspace | Start / Select |
 | I J K L | Circle pad |
-| Mouse | Touches the bottom screen |
+| Mouse or touch screen | Touches the bottom screen (and the buttons drawn over the top screen) |
 | Esc | Zakuro's menu (settings, controls, save states) |
 | F5 / F8 | Save state / load state |
 | R | Restart the stage |

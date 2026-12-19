@@ -1110,6 +1110,19 @@ index 0000000..389f1aa
 +        assert!(!draws_top_screen(240 | (319 << 12) | 1 << 24));
 +    }
 +}
+diff --git a/crates/zakuro/Cargo.toml b/crates/zakuro/Cargo.toml
+index d03c9ab..e35d6c4 100644
+--- a/crates/zakuro/Cargo.toml
++++ b/crates/zakuro/Cargo.toml
+@@ -44,6 +44,8 @@ nokhwa = { version = "0.10.11", default-features = false, features = ["input-v4l
+ 
+ [target.'cfg(windows)'.dependencies]
+ nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
++# Sony's DualSense and DualShock 4 read from their own reports, which Windows' controller layer often doesn't know
++hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+ # the Switch's Pro Controller read from its own reports, opened shared w/ the system, which puts it in a mode gilrs reads wrong
 diff --git a/crates/zakuro/src/cli.rs b/crates/zakuro/src/cli.rs
 index c1278b1..0841051 100644
 --- a/crates/zakuro/src/cli.rs
@@ -1133,6 +1146,115 @@ index c1278b1..0841051 100644
  The system font cannot be generated: put a dump at sysdata/shared_font.bin, in
  the working directory or where saves live, for titles that render text with it.
  ";
+diff --git a/crates/zakuro/src/gamepad.rs b/crates/zakuro/src/gamepad.rs
+index 8547446..3a23db8 100644
+--- a/crates/zakuro/src/gamepad.rs
++++ b/crates/zakuro/src/gamepad.rs
+@@ -4,7 +4,7 @@
+ use gilrs::{Axis, Button, EventType, Gamepad, Gilrs};
+ use zakuro_core::services::hid::{InputState, PadState};
+ 
+-use crate::pro_controller::{is_pro_controller, Controllers, Report};
++use crate::pro_controller::{is_pro_controller, is_sony_pad, Controllers, Report, NINTENDO, SONY};
+ use crate::settings::PadButtons;
+ 
+ /// how far a stick has to lean b4 it counts, some rest a bit off center
+@@ -18,11 +18,15 @@ pub struct Gamepads {
+     pro: Controllers,
+     /// the buttons they held at the last poll, to tell which got pressed since
+     pro_held: Vec<Button>,
++    /// rumbles playing, kept till they're done (dropping one stops it)
++    rumbles: Vec<(gilrs::ff::Effect, std::time::Instant)>,
+ }
+ 
+-/// is gilrs's reading of a controller left out, a Pro Controller's while one is read from its reports
++/// is gilrs's reading of a controller left out, a Pro Controller's or a Sony one's while one is read from its reports
+ fn left_out(pad: &Gamepad, reports: &[Report]) -> bool {
+-    !reports.is_empty() && is_pro_controller(pad.vendor_id(), pad.product_id(), pad.name())
++    let reading = |vendor: u16| reports.iter().any(|report| report.vendor == vendor);
++    (reading(NINTENDO) && is_pro_controller(pad.vendor_id(), pad.product_id(), pad.name()))
++        || (reading(SONY) && is_sony_pad(pad.vendor_id(), pad.product_id()))
+ }
+ 
+ impl Gamepads {
+@@ -30,7 +34,35 @@ impl Gamepads {
+         let gilrs = Gilrs::new()
+             .inspect_err(|error| log::warn!("controllers are not available, {error}"))
+             .ok();
+-        Gamepads { gilrs, buttons, pro: Controllers::new(), pro_held: Vec::new() }
++        Gamepads { gilrs, buttons, pro: Controllers::new(), pro_held: Vec::new(), rumbles: Vec::new() }
++    }
++
++    /// shakes every controller that can: the big (strong) and small (weak) motors, 0 to 65535, for ms milliseconds
++    pub fn rumble(&mut self, strong: u16, weak: u16, ms: u32) {
++        use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
++        let now = std::time::Instant::now();
++        self.rumbles.retain(|(_, until)| *until > now);
++        let Some(gilrs) = &mut self.gilrs else { return };
++        let pads: Vec<_> = gilrs.gamepads().filter(|(_, pad)| pad.is_ff_supported()).map(|(id, _)| id).collect();
++        if pads.is_empty() {
++            log::info!("rumble: no controller here can rumble");
++            return;
++        }
++        let play = Replay { play_for: Ticks::from_ms(ms), ..Default::default() };
++        let effect = EffectBuilder::new()
++            .add_effect(BaseEffect { kind: BaseEffectType::Strong { magnitude: strong }, scheduling: play, ..Default::default() })
++            .add_effect(BaseEffect { kind: BaseEffectType::Weak { magnitude: weak }, scheduling: play, ..Default::default() })
++            .gamepads(&pads)
++            // an effect plays again and again till it's dropped, unless told how long to
++            .repeat(Repeat::For(Ticks::from_ms(ms)))
++            .finish(gilrs);
++        match effect.and_then(|effect| effect.play().map(|()| effect)) {
++            Ok(effect) => {
++                log::info!("rumble: {strong} {weak} for {ms}ms on {} controller(s)", pads.len());
++                self.rumbles.push((effect, now + std::time::Duration::from_millis(u64::from(ms) + 100)));
++            }
++            Err(error) => log::info!("rumble didn't work: {error}"),
++        }
+     }
+ 
+     pub fn set_buttons(&mut self, buttons: PadButtons) {
+@@ -39,6 +71,9 @@ impl Gamepads {
+ 
+     /// takes in what the controllers did since the last call and returns the buttons pressed meanwhile
+     pub fn poll(&mut self) -> Vec<Button> {
++        // rumbles that are done are dropped, which stops them
++        let now = std::time::Instant::now();
++        self.rumbles.retain(|(_, until)| *until > now);
+         let mut pressed = Vec::new();
+         let reports = self.pro.reports();
+         if let Some(gilrs) = &mut self.gilrs {
+@@ -85,7 +120,7 @@ impl Gamepads {
+                 continue;
+             }
+             for (button, bound) in self.buttons.map() {
+-                if pad.is_pressed(bound) {
++                if pad.is_pressed(bound) || trigger_pulled(&pad, bound) {
+                     state.buttons.set(button, true);
+                 }
+             }
+@@ -165,3 +200,21 @@ mod tests {
+         assert_eq!((applied.circle_x, applied.circle_y, applied.touch), (1.0, 0.0, Some((1, 2))));
+     }
+ }
++
++/// a trigger pulled past halfway: some controllers (the ROG Ally's own, w/o a known layout) give their triggers only
++/// as an analog value, or as the Z axes, and never as a press
++fn trigger_pulled(pad: &gilrs::Gamepad, bound: Button) -> bool {
++    let axis = match bound {
++        Button::LeftTrigger2 => Axis::LeftZ,
++        Button::RightTrigger2 => Axis::RightZ,
++        _ => return false,
++    };
++    let (value, z) = (pad.button_data(bound).map_or(0.0, |data| data.value()), pad.value(axis));
++    let pulled = value > 0.5 || z > 0.5;
++    // said once, for working out a controller that doesn't do what's expected
++    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if (pulled || pad.is_pressed(bound)) && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
++        log::info!("{}: {bound:?} pulled, pressed {}, value {value:.2}, axis {z:.2}", pad.name(), pad.is_pressed(bound));
++    }
++    pulled
++}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
 index 301e984..be96ed3 100644
 --- a/crates/zakuro/src/lib.rs
@@ -1595,6 +1717,288 @@ index 0000000..0c6b2a1
 +    }
 +    Some(dir)
 +}
+diff --git a/crates/zakuro/src/pro_controller.rs b/crates/zakuro/src/pro_controller.rs
+index 76f13aa..9dc4525 100644
+--- a/crates/zakuro/src/pro_controller.rs
++++ b/crates/zakuro/src/pro_controller.rs
+@@ -5,13 +5,21 @@
+ //! on macOS such a controller gets read here, straight from its reports, and gilrs's reading of it is left out while they come
+ //! nothing gets sent to it, the system keeps driving it
+ 
+-// the reports only get read on macOS, elsewhere only the tests parse them
+-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
++//! on Windows the same is done for Sony's DualSense and DualShock 4, which Windows' own controller layer (what gilrs
++//! reads there) often doesn't know: their reports are read here, and gilrs's reading of them left out while they come
++
++// the reports only get read on macOS and Windows, elsewhere only the tests parse them
++#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+ 
+ use gilrs::Button;
+ 
+ pub const NINTENDO: u16 = 0x057E;
+ pub const PRO_CONTROLLER: u16 = 0x2009;
++pub const SONY: u16 = 0x054C;
++/// the DualSense and the DualSense Edge
++const DUALSENSES: [u16; 2] = [0x0CE6, 0x0DF2];
++/// the DualShock 4s, the first and second kind, and Sony's wireless adapter for them
++const DUALSHOCKS: [u16; 3] = [0x05C4, 0x09CC, 0x0BA0];
+ /// what the controllers made like it go by
+ const NAME: &str = "Pro Controller";
+ 
+@@ -20,6 +28,11 @@ pub fn is_pro_controller(vendor: Option<u16>, product: Option<u16>, name: &str)
+     (vendor == Some(NINTENDO) && product == Some(PRO_CONTROLLER)) || name == NAME
+ }
+ 
++/// is a controller a DualSense or a DualShock 4
++pub fn is_sony_pad(vendor: Option<u16>, product: Option<u16>) -> bool {
++    vendor == Some(SONY) && product.is_some_and(|product| DUALSENSES.contains(&product) || DUALSHOCKS.contains(&product))
++}
++
+ /// the buttons in a full report, the byte after the report id each is in, its bit and the button it is,
+ /// by where it sits as gilrs names them
+ /// the Switch's A, B, X and Y are where the 3DS has them
+@@ -51,6 +64,8 @@ const FIRST_REACH: f32 = 1000.0;
+ /// what a full report says, the buttons held plus the left and right sticks, x and y from -1 to 1, up positive
+ #[derive(Debug, Clone, Default, PartialEq)]
+ pub struct Report {
++    /// whose controller, Nintendo's or Sony's
++    pub vendor: u16,
+     pub buttons: Vec<Button>,
+     pub left: [f32; 2],
+     pub right: [f32; 2],
+@@ -91,16 +106,77 @@ pub fn parse(report: &[u8], calibration: &mut Calibration) -> Option<Report> {
+     };
+     let ((lx, ly), (rx, ry)) = (stick(6), stick(9));
+     Some(Report {
++        vendor: NINTENDO,
+         buttons,
+         left: [calibration.axis(0, lx), calibration.axis(1, ly)],
+         right: [calibration.axis(2, rx), calibration.axis(3, ry)],
+     })
+ }
+ 
++/// what a Sony controller's input report says (product its id), none for any other report.
++/// both kinds have the sticks first (8 bits each, 128 at rest, down growing), then the DualSense its triggers and a
++/// counter, then three bytes of buttons: the d pad as a direction 0 (up) to 7 going clockwise (8 none) w/ the face
++/// buttons over it, the shoulders and the small buttons, the PS button
++pub fn parse_sony(report: &[u8], product: u16) -> Option<Report> {
++    let dualsense = DUALSENSES.contains(&product);
++    // where the sticks start and the buttons are, by report: over USB 0x01, over Bluetooth 0x31 (DualSense) and 0x11
++    // (DualShock 4) w/ a byte or two more in front, and the DualSense's short Bluetooth report 0x01 laid out like a DualShock 4's
++    let (sticks, buttons) = match (report.first()?, dualsense, report.len()) {
++        (0x01, true, 64..) => (1, 8),
++        (0x31, true, 12..) => (2, 9),
++        (0x01, _, 10..) => (1, 5),
++        (0x11, false, 10..) => (3, 7),
++        _ => return None,
++    };
++    if report.len() < buttons + 3 {
++        return None;
++    }
++    let (faces, shoulders, home) = (report[buttons], report[buttons + 1], report[buttons + 2]);
++    let mut held = Vec::new();
++    // the d pad's direction, the diagonals holding both its sides
++    let directions: [&[Button]; 8] = [
++        &[Button::DPadUp],
++        &[Button::DPadUp, Button::DPadRight],
++        &[Button::DPadRight],
++        &[Button::DPadDown, Button::DPadRight],
++        &[Button::DPadDown],
++        &[Button::DPadDown, Button::DPadLeft],
++        &[Button::DPadLeft],
++        &[Button::DPadUp, Button::DPadLeft],
++    ];
++    if let Some(pad) = directions.get((faces & 0x0F) as usize) {
++        held.extend_from_slice(pad);
++    }
++    // square, cross, circle, triangle by where they sit
++    let bits = [
++        (faces, 0x10, Button::West),
++        (faces, 0x20, Button::South),
++        (faces, 0x40, Button::East),
++        (faces, 0x80, Button::North),
++        (shoulders, 0x01, Button::LeftTrigger),
++        (shoulders, 0x02, Button::RightTrigger),
++        (shoulders, 0x04, Button::LeftTrigger2),
++        (shoulders, 0x08, Button::RightTrigger2),
++        (shoulders, 0x10, Button::Select),
++        (shoulders, 0x20, Button::Start),
++        (shoulders, 0x40, Button::LeftThumb),
++        (shoulders, 0x80, Button::RightThumb),
++        (home, 0x01, Button::Mode),
++    ];
++    held.extend(bits.iter().filter(|&&(byte, bit, _)| byte & bit != 0).map(|&(.., button)| button));
++    let axis = |at: usize| ((report[at] as f32 - 128.0) / 127.0).clamp(-1.0, 1.0);
++    Some(Report {
++        vendor: SONY,
++        buttons: held,
++        left: [axis(sticks), -axis(sticks + 1)],
++        right: [axis(sticks + 2), -axis(sticks + 3)],
++    })
++}
++
+ /// the Pro Controllers read from their reports, the latest of each
+ #[derive(Default)]
+ pub struct Controllers {
+-    #[cfg(target_os = "macos")]
++    #[cfg(any(target_os = "macos", windows))]
+     latest: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, (Report, std::time::Instant)>>>,
+ }
+ 
+@@ -111,9 +187,10 @@ impl Controllers {
+         controllers
+     }
+ 
+-    /// starts looking for them, on macOS only, where the system puts them in the mode gilrs can't read
++    /// starts looking for them, on macOS (Pro Controllers, which the system puts in the mode gilrs can't read) and
++    /// Windows (Sony's)
+     fn watch(&self) {
+-        #[cfg(target_os = "macos")]
++        #[cfg(any(target_os = "macos", windows))]
+         {
+             let latest = self.latest.clone();
+             if let Err(error) = std::thread::Builder::new().name("pro controllers".into()).spawn(move || reader::watch(&latest)) {
+@@ -124,7 +201,7 @@ impl Controllers {
+ 
+     /// the latest report of each controller sending full reports now
+     pub fn reports(&self) -> Vec<Report> {
+-        #[cfg(target_os = "macos")]
++        #[cfg(any(target_os = "macos", windows))]
+         {
+             // a controller whose reports stopped (gone, or back to the simple mode gilrs reads) is gilrs's again
+             let fresh = std::time::Duration::from_millis(500);
+@@ -132,18 +209,27 @@ impl Controllers {
+                 return latest.values().filter(|(_, at)| at.elapsed() < fresh).map(|(report, _)| report.clone()).collect();
+             }
+         }
++        // gilrs doesn't know Android, the activity tells about the controllers there
++        #[cfg(target_os = "android")]
++        return vec![crate::android::pad()];
++        #[cfg(not(target_os = "android"))]
+         Vec::new()
+     }
+ }
+ 
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", windows))]
+ mod reader {
+     use std::collections::BTreeMap;
+     use std::sync::atomic::{AtomicBool, Ordering};
+     use std::sync::{Arc, Mutex};
+     use std::time::{Duration, Instant};
+ 
+-    use super::{is_pro_controller, parse, Calibration, Report};
++    use super::{is_pro_controller, is_sony_pad, parse, parse_sony, Calibration, Report};
++
++    /// the controllers read here: Pro Controllers on macOS, Sony's on Windows
++    fn wanted(vendor: u16, product: u16, name: &str) -> bool {
++        if cfg!(target_os = "macos") { is_pro_controller(Some(vendor), Some(product), name) } else { is_sony_pad(Some(vendor), Some(product)) }
++    }
+ 
+     type Latest = Arc<Mutex<BTreeMap<String, (Report, Instant)>>>;
+ 
+@@ -160,7 +246,7 @@ mod reader {
+         loop {
+             reading.retain(|_, alive| alive.load(Ordering::Relaxed));
+             for info in api.device_list() {
+-                if !is_pro_controller(Some(info.vendor_id()), Some(info.product_id()), info.product_string().unwrap_or("")) {
++                if !wanted(info.vendor_id(), info.product_id(), info.product_string().unwrap_or("")) {
+                     continue;
+                 }
+                 let path = info.path().to_string_lossy().into_owned();
+@@ -170,11 +256,11 @@ mod reader {
+                 match api.open_path(info.path()) {
+                     Ok(device) => {
+                         let alive = Arc::new(AtomicBool::new(true));
+-                        let (latest, keep, name) = (latest.clone(), alive.clone(), path.clone());
+-                        let started = std::thread::Builder::new().name("pro controller".into()).spawn(move || read(device, &name, &latest, &keep));
++                        let (latest, keep, name, product) = (latest.clone(), alive.clone(), path.clone(), info.product_id());
++                        let started = std::thread::Builder::new().name("pro controller".into()).spawn(move || read(device, product, &name, &latest, &keep));
+                         match started {
+                             Ok(_) => {
+-                                log::info!("reading a Pro Controller from its reports");
++                                log::info!("reading a controller from its reports, {} {:04x}:{:04x}", info.product_string().unwrap_or("?"), info.vendor_id(), product);
+                                 reading.insert(path, alive);
+                             }
+                             Err(error) => log::warn!("could not start reading a Pro Controller, {error}"),
+@@ -191,21 +277,23 @@ mod reader {
+     }
+ 
+     /// reads a controller till it goes away
+-    fn read(device: hidapi::HidDevice, path: &str, latest: &Latest, alive: &AtomicBool) {
++    fn read(device: hidapi::HidDevice, product: u16, path: &str, latest: &Latest, alive: &AtomicBool) {
++        let sony = is_sony_pad(Some(super::SONY), Some(product));
+         let mut calibration = Calibration::default();
+         let mut buffer = [0u8; 64];
+         loop {
+             match device.read_timeout(&mut buffer, 500) {
+                 Ok(0) => {}
+                 Ok(length) => {
+-                    if let Some(report) = parse(&buffer[..length], &mut calibration) {
++                    let report = if sony { parse_sony(&buffer[..length], product) } else { parse(&buffer[..length], &mut calibration) };
++                    if let Some(report) = report {
+                         if let Ok(mut latest) = latest.lock() {
+                             latest.insert(path.to_owned(), (report, Instant::now()));
+                         }
+                     }
+                 }
+                 Err(error) => {
+-                    log::info!("a Pro Controller went away, {error}");
++                    log::info!("a controller read from its reports went away, {error}");
+                     break;
+                 }
+             }
+@@ -239,7 +327,7 @@ mod tests {
+         let mut calibration = Calibration::default();
+         for timer in 0..=255 {
+             let parsed = parse(&report(timer, [0; 3], (2048, 2048), (2048, 2048)), &mut calibration).unwrap();
+-            assert_eq!(parsed, Report::default(), "timer {timer}");
++            assert_eq!(parsed, Report { vendor: NINTENDO, ..Report::default() }, "timer {timer}");
+         }
+     }
+ 
+@@ -270,6 +358,41 @@ mod tests {
+         assert_eq!(parse(&[0x30, 0], &mut calibration), None);
+     }
+ 
++    #[test]
++    fn sony_reports_read_over_usb_and_bluetooth() {
++        // a DualSense over USB: left stick pushed right and up, cross and L1, d pad down-left
++        let mut usb = vec![0u8; 64];
++        usb[..11].copy_from_slice(&[0x01, 255, 0, 128, 128, 0, 0, 7, 0x20 | 5, 0x01, 0x00]);
++        let report = parse_sony(&usb, 0x0CE6).unwrap();
++        assert_eq!(report.vendor, SONY);
++        assert_eq!(report.left, [1.0, 1.0]);
++        assert_eq!(report.right, [0.0, 0.0]);
++        for button in [Button::South, Button::LeftTrigger, Button::DPadDown, Button::DPadLeft] {
++            assert!(report.buttons.contains(&button), "{button:?} in {:?}", report.buttons);
++        }
++        assert_eq!(report.buttons.len(), 4);
++        // the same over Bluetooth's full report, a byte further on
++        let mut bluetooth = vec![0u8; 78];
++        bluetooth[0] = 0x31;
++        bluetooth[1..12].copy_from_slice(&usb[..11]);
++        assert_eq!(parse_sony(&bluetooth, 0x0CE6), Some(report));
++        // a DualShock 4 over USB: circle and options, the d pad let go, the PS button
++        let mut ds4 = vec![0u8; 64];
++        ds4[..8].copy_from_slice(&[0x01, 128, 128, 128, 0, 0x40 | 8, 0x20, 0x01]);
++        let report = parse_sony(&ds4, 0x09CC).unwrap();
++        assert_eq!(report.buttons, vec![Button::East, Button::Start, Button::Mode]);
++        assert_eq!(report.right, [0.0, 1.0]);
++        // and over Bluetooth, two bytes further on
++        let mut ds4_bluetooth = vec![0u8; 78];
++        ds4_bluetooth[0] = 0x11;
++        ds4_bluetooth[3..10].copy_from_slice(&ds4[1..8]);
++        assert_eq!(parse_sony(&ds4_bluetooth, 0x09CC).unwrap().buttons, vec![Button::East, Button::Start, Button::Mode]);
++        // other reports and other controllers are no input
++        assert_eq!(parse_sony(&[0x05, 0, 0], 0x0CE6), None);
++        assert!(!is_sony_pad(Some(SONY), Some(0x1234)));
++        assert!(is_sony_pad(Some(SONY), Some(0x0CE6)));
++    }
++
+     #[test]
+     fn pro_controllers_are_told_by_ids_or_name() {
+         assert!(is_pro_controller(Some(NINTENDO), Some(PRO_CONTROLLER), "Wireless Gamepad"));
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
 index 6d8b6b7..4b99572 100644
 --- a/crates/zakuro/src/recompile.rs

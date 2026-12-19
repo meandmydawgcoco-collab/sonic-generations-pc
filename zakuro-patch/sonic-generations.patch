@@ -1718,10 +1718,10 @@ index 0000000..0c6b2a1
 +    Some(dir)
 +}
 diff --git a/crates/zakuro/src/pro_controller.rs b/crates/zakuro/src/pro_controller.rs
-index 76f13aa..9dc4525 100644
+index 76f13aa..10f8f67 100644
 --- a/crates/zakuro/src/pro_controller.rs
 +++ b/crates/zakuro/src/pro_controller.rs
-@@ -5,13 +5,21 @@
+@@ -5,13 +5,24 @@
  //! on macOS such a controller gets read here, straight from its reports, and gilrs's reading of it is left out while they come
  //! nothing gets sent to it, the system keeps driving it
  
@@ -1729,6 +1729,9 @@ index 76f13aa..9dc4525 100644
 -#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 +//! on Windows the same is done for Sony's DualSense and DualShock 4, which Windows' own controller layer (what gilrs
 +//! reads there) often doesn't know: their reports are read here, and gilrs's reading of them left out while they come
++//! and for the Pro Controller, which Windows reads by the same wrong descriptor once anything (Steam, a game) has put
++//! it in full reports, so its buttons press themselves: on Windows it's asked for full reports when it's opened (the
++//! one subcommand Steam and the Switch send too), then read here like on macOS
 +
 +// the reports only get read on macOS and Windows, elsewhere only the tests parse them
 +#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
@@ -1745,7 +1748,7 @@ index 76f13aa..9dc4525 100644
  /// what the controllers made like it go by
  const NAME: &str = "Pro Controller";
  
-@@ -20,6 +28,11 @@ pub fn is_pro_controller(vendor: Option<u16>, product: Option<u16>, name: &str)
+@@ -20,6 +31,11 @@ pub fn is_pro_controller(vendor: Option<u16>, product: Option<u16>, name: &str)
      (vendor == Some(NINTENDO) && product == Some(PRO_CONTROLLER)) || name == NAME
  }
  
@@ -1757,7 +1760,7 @@ index 76f13aa..9dc4525 100644
  /// the buttons in a full report, the byte after the report id each is in, its bit and the button it is,
  /// by where it sits as gilrs names them
  /// the Switch's A, B, X and Y are where the 3DS has them
-@@ -51,6 +64,8 @@ const FIRST_REACH: f32 = 1000.0;
+@@ -51,6 +67,8 @@ const FIRST_REACH: f32 = 1000.0;
  /// what a full report says, the buttons held plus the left and right sticks, x and y from -1 to 1, up positive
  #[derive(Debug, Clone, Default, PartialEq)]
  pub struct Report {
@@ -1766,7 +1769,7 @@ index 76f13aa..9dc4525 100644
      pub buttons: Vec<Button>,
      pub left: [f32; 2],
      pub right: [f32; 2],
-@@ -91,16 +106,77 @@ pub fn parse(report: &[u8], calibration: &mut Calibration) -> Option<Report> {
+@@ -91,16 +109,77 @@ pub fn parse(report: &[u8], calibration: &mut Calibration) -> Option<Report> {
      };
      let ((lx, ly), (rx, ry)) = (stick(6), stick(9));
      Some(Report {
@@ -1845,7 +1848,7 @@ index 76f13aa..9dc4525 100644
      latest: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, (Report, std::time::Instant)>>>,
  }
  
-@@ -111,9 +187,10 @@ impl Controllers {
+@@ -111,9 +190,10 @@ impl Controllers {
          controllers
      }
  
@@ -1858,7 +1861,7 @@ index 76f13aa..9dc4525 100644
          {
              let latest = self.latest.clone();
              if let Err(error) = std::thread::Builder::new().name("pro controllers".into()).spawn(move || reader::watch(&latest)) {
-@@ -124,7 +201,7 @@ impl Controllers {
+@@ -124,7 +204,7 @@ impl Controllers {
  
      /// the latest report of each controller sending full reports now
      pub fn reports(&self) -> Vec<Report> {
@@ -1867,7 +1870,7 @@ index 76f13aa..9dc4525 100644
          {
              // a controller whose reports stopped (gone, or back to the simple mode gilrs reads) is gilrs's again
              let fresh = std::time::Duration::from_millis(500);
-@@ -132,18 +209,27 @@ impl Controllers {
+@@ -132,18 +212,44 @@ impl Controllers {
                  return latest.values().filter(|(_, at)| at.elapsed() < fresh).map(|(report, _)| report.clone()).collect();
              }
          }
@@ -1892,12 +1895,29 @@ index 76f13aa..9dc4525 100644
 +
 +    /// the controllers read here: Pro Controllers on macOS, Sony's on Windows
 +    fn wanted(vendor: u16, product: u16, name: &str) -> bool {
-+        if cfg!(target_os = "macos") { is_pro_controller(Some(vendor), Some(product), name) } else { is_sony_pad(Some(vendor), Some(product)) }
++        is_pro_controller(Some(vendor), Some(product), name) || (cfg!(windows) && is_sony_pad(Some(vendor), Some(product)))
++    }
++
++    /// on Windows, asks a Pro Controller for its full reports (0x30), the ones read here: over USB the handshake that
++    /// has it talk HID first, then subcommand 0x03 w/ the rumble left at rest; whatever it doesn't take is let be
++    #[cfg(windows)]
++    fn ask_full_reports(device: &hidapi::HidDevice) {
++        const REST: [u8; 8] = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
++        for usb in [[0x80u8, 0x02], [0x80, 0x04]] {
++            let _ = device.write(&usb);
++        }
++        let mut subcommand = vec![0x01, 0x00];
++        subcommand.extend_from_slice(&REST);
++        subcommand.extend_from_slice(&[0x03, 0x30]);
++        match device.write(&subcommand) {
++            Ok(_) => log::info!("asked a Pro Controller for its full reports"),
++            Err(error) => log::debug!("a Pro Controller didn't take the ask for full reports, {error}"),
++        }
 +    }
  
      type Latest = Arc<Mutex<BTreeMap<String, (Report, Instant)>>>;
  
-@@ -160,7 +246,7 @@ mod reader {
+@@ -160,7 +266,7 @@ mod reader {
          loop {
              reading.retain(|_, alive| alive.load(Ordering::Relaxed));
              for info in api.device_list() {
@@ -1906,9 +1926,14 @@ index 76f13aa..9dc4525 100644
                      continue;
                  }
                  let path = info.path().to_string_lossy().into_owned();
-@@ -170,11 +256,11 @@ mod reader {
+@@ -169,12 +275,16 @@ mod reader {
+                 }
                  match api.open_path(info.path()) {
                      Ok(device) => {
++                        #[cfg(windows)]
++                        if is_pro_controller(Some(info.vendor_id()), Some(info.product_id()), info.product_string().unwrap_or("")) {
++                            ask_full_reports(&device);
++                        }
                          let alive = Arc::new(AtomicBool::new(true));
 -                        let (latest, keep, name) = (latest.clone(), alive.clone(), path.clone());
 -                        let started = std::thread::Builder::new().name("pro controller".into()).spawn(move || read(device, &name, &latest, &keep));
@@ -1921,7 +1946,7 @@ index 76f13aa..9dc4525 100644
                                  reading.insert(path, alive);
                              }
                              Err(error) => log::warn!("could not start reading a Pro Controller, {error}"),
-@@ -191,21 +277,23 @@ mod reader {
+@@ -191,21 +301,23 @@ mod reader {
      }
  
      /// reads a controller till it goes away
@@ -1948,7 +1973,7 @@ index 76f13aa..9dc4525 100644
                      break;
                  }
              }
-@@ -239,7 +327,7 @@ mod tests {
+@@ -239,7 +351,7 @@ mod tests {
          let mut calibration = Calibration::default();
          for timer in 0..=255 {
              let parsed = parse(&report(timer, [0; 3], (2048, 2048), (2048, 2048)), &mut calibration).unwrap();
@@ -1957,7 +1982,7 @@ index 76f13aa..9dc4525 100644
          }
      }
  
-@@ -270,6 +358,41 @@ mod tests {
+@@ -270,6 +382,41 @@ mod tests {
          assert_eq!(parse(&[0x30, 0], &mut calibration), None);
      }
  

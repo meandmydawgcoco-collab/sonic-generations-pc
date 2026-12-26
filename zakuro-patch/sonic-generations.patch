@@ -686,8 +686,258 @@ index 057d0e7..5556c3e 100644
      if portable {
          extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
          flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+diff --git a/crates/zakuro-gpu/src/interpolation.rs b/crates/zakuro-gpu/src/interpolation.rs
+index 5bdbee2..e4d5d1e 100644
+--- a/crates/zakuro-gpu/src/interpolation.rs
++++ b/crates/zakuro-gpu/src/interpolation.rs
+@@ -91,11 +91,11 @@ pub(crate) struct Interpolation {
+     now: HashMap<u64, Drawn>,
+     /// uniforms in between given back, for the next ones instead of allocating
+     spare: Option<Box<Uniforms>>,
+-    /// the uniforms each program places its vertices w/, by its fingerprint, its entry point,
++    /// the uniforms each program places its vertices w/, by its fingerprint, its entry point, its bool uniforms,
+     /// the outputs that place them and those of the textures' coords (see ShaderUnit::uniforms_feeding),
+     /// the ones it may read for the coords too second
+     /// only those move in between, a texture's offset into a sprite sheet or a flag stay as the frame has them
+-    placing: HashMap<(u64, u32, u16, u16), (u128, u128)>,
++    placing: HashMap<(u64, u32, u16, u16, u16), (u128, u128)>,
+     /// this frame's counts, see Matches
+     draws: u32,
+     matched: u32,
+@@ -130,8 +130,16 @@ impl Interpolation {
+     /// the uniforms halfway between the draw's and those of the frame b4's draw that matches it, to draw it again in between
+     /// none when they're the same, it has no match, it jumped, or nothing is drawn in between
+     /// the draw's own are kept for the next frame's to match, a draw thru a geometry shader is left as is
++    /// flat says whether it's 2D (see draws_flat), only asked for one whose textures' coords may have changed
+     /// give the uniforms back once drawn w/
+-    pub(crate) fn draw(&mut self, registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>, between: bool) -> Option<Box<Uniforms>> {
++    pub(crate) fn draw(
++        &mut self,
++        registers: &[u32],
++        vertex: &ShaderUnit,
++        geometry: Option<&ShaderUnit>,
++        between: bool,
++        flat: impl FnOnce() -> bool,
++    ) -> Option<Box<Uniforms>> {
+         self.draws += 1;
+         let key = key(registers, vertex, geometry);
+         let drawn = self.now.entry(key).or_default();
+@@ -149,7 +157,7 @@ impl Interpolation {
+         let (outputs, coordinates) = crate::raster::placing_outputs(registers);
+         let (placing, shared) = *self
+             .placing
+-            .entry((vertex.fingerprint(), vertex.entry_point, outputs, coordinates))
++            .entry((vertex.fingerprint(), vertex.entry_point, vertex.bool_uniforms, outputs, coordinates))
+             .or_insert_with(|| vertex.uniforms_feeding(outputs, coordinates));
+         let drawn = self.before.get_mut(&key)?;
+         let now = self.now.get_mut(&key)?;
+@@ -170,6 +178,11 @@ impl Interpolation {
+         if !before.iter().zip(now.iter()).enumerate().any(|(uniform, (before, now))| changes(uniform, before, now)) {
+             return None;
+         }
++        // a 2D sprite whose place in its sheet changed is another picture, like a counter's next digit, and is as the frame has it:
++        // its rectangle, in the uniforms too, halfway to another's cuts the sheet at the wrong place (Sonic Generations' timer)
++        if before.iter().zip(now.iter()).enumerate().any(|(uniform, (before, now))| shared(uniform) && before != now) && flat() {
++            return None;
++        }
+         let mut between = self.spare.take().unwrap_or_else(|| Box::new([[0.0; 4]; FLOAT_UNIFORMS]));
+         let mut jumped = false;
+         // a component jumps when its move differs from its move the frame b4 by more than JUMP says,
+@@ -307,22 +320,22 @@ mod tests {
+     #[test]
+     fn draws_match_the_frame_before_in_order() {
+         let mut interpolation = Interpolation::default();
+-        assert!(interpolation.draw(&registers(3), &unit(0.0), None, true).is_none(), "nothing before");
+-        assert!(interpolation.draw(&registers(3), &unit(4.0), None, true).is_none());
+-        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true).is_none());
++        assert!(interpolation.draw(&registers(3), &unit(0.0), None, true, || false).is_none(), "nothing before");
++        assert!(interpolation.draw(&registers(3), &unit(4.0), None, true, || false).is_none());
++        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true, || false).is_none());
+         let first = interpolation.frame_done();
+         assert_eq!(first, Matches { draws: 3, matched: 0, moved: 0, jumped: 0, jumping: 0 });
+         assert!(!first.smooth());
+ 
+-        let between = interpolation.draw(&registers(3), &unit(0.5), None, true).expect("moved");
++        let between = interpolation.draw(&registers(3), &unit(0.5), None, true, || false).expect("moved");
+         assert_eq!(between[0], [1.0, 0.0, 0.0, 0.25]);
+         assert_eq!(between[1], [0.0, 1.0, 0.0, 2.0]);
+         interpolation.give_back(between);
+-        let between = interpolation.draw(&registers(3), &unit(4.2), None, true).expect("the second matches the second");
++        let between = interpolation.draw(&registers(3), &unit(4.2), None, true, || false).expect("the second matches the second");
+         assert!((between[0][3] - 4.1).abs() < 1e-6);
+         interpolation.give_back(between);
+-        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true).is_none(), "stayed");
+-        assert!(interpolation.draw(&registers(9), &unit(1.0), None, true).is_none(), "new");
++        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true, || false).is_none(), "stayed");
++        assert!(interpolation.draw(&registers(9), &unit(1.0), None, true, || false).is_none(), "new");
+         let second = interpolation.frame_done();
+         assert_eq!(second, Matches { draws: 4, matched: 3, moved: 2, jumped: 0, jumping: 0 });
+         assert!(second.smooth());
+@@ -353,17 +366,22 @@ mod tests {
+         };
+         let mut interpolation = Interpolation::default();
+         for (x, shared) in [(0.0, 0.3), (0.1, 5.0)] {
+-            if let Some(between) = interpolation.draw(&registers, &at(x, shared), None, true) {
++            if let Some(between) = interpolation.draw(&registers, &at(x, shared), None, true, || false) {
+                 interpolation.give_back(between);
+             }
+             interpolation.frame_done();
+         }
+-        let between = interpolation.draw(&registers, &at(0.2, -5.0), None, true).expect("its place moved");
++        let between = interpolation.draw(&registers, &at(0.2, -5.0), None, true, || false).expect("its place moved");
+         assert!((between[0][3] - 0.15).abs() < 1e-6);
+         assert_eq!(between[20][0], -5.0, "the shared one as the frame has it");
+         interpolation.give_back(between);
+         assert_eq!(interpolation.frame_done().jumped, 0);
+-        assert!(interpolation.draw(&registers, &at(0.2, 6.0), None, true).is_none(), "only the shared one changed, and jumped");
++        assert!(interpolation.draw(&registers, &at(0.2, 6.0), None, true, || false).is_none(), "only the shared one changed, and jumped");
++        interpolation.frame_done();
++        // drawn in 2D it's a counter's next digit, its place isn't between the two digits' either
++        assert!(interpolation.draw(&registers, &at(0.3, 6.1), None, true, || true).is_none(), "another picture of the sheet");
++        interpolation.frame_done();
++        assert!(interpolation.draw(&registers, &at(0.4, 6.1), None, true, || true).is_some(), "the same picture moves");
+     }
+ 
+     /// a model going on like it went moves in between however fast, thru zero too, once it's moved a frame, its first move that fast jumps
+@@ -372,7 +390,7 @@ mod tests {
+         let mut interpolation = Interpolation::default();
+         let mut moved = Vec::new();
+         for x in [-16.3, -5.7, 5.1, 16.2, 27.5] {
+-            let between = interpolation.draw(&registers(3), &unit(x), None, true);
++            let between = interpolation.draw(&registers(3), &unit(x), None, true, || false);
+             moved.push(between.is_some());
+             if let Some(between) = between {
+                 interpolation.give_back(between);
+@@ -407,12 +425,12 @@ mod tests {
+         };
+         let mut interpolation = Interpolation::default();
+         for (t, turn) in [(0.0, 0.8), (1.0, 0.75)] {
+-            if let Some(between) = interpolation.draw(&registers, &at(t, turn), None, true) {
++            if let Some(between) = interpolation.draw(&registers, &at(t, turn), None, true, || false) {
+                 interpolation.give_back(between);
+             }
+             interpolation.frame_done();
+         }
+-        let between = interpolation.draw(&registers, &at(2.0, -0.6), None, true).expect("the bone moved");
++        let between = interpolation.draw(&registers, &at(2.0, -0.6), None, true, || false).expect("the bone moved");
+         assert!((between[20][3] - 12.05).abs() < 1e-5, "the steady rows halfway");
+         assert!((between[22][2] - 0.075).abs() < 1e-6, "the row that jumped halfway too, not as the frame has it");
+         interpolation.give_back(between);
+@@ -426,8 +444,8 @@ mod tests {
+     fn draws_that_keep_jumping_count_apart() {
+         let mut interpolation = Interpolation::default();
+         let mut frame = |batch: f32, model: f32| {
+-            let batch = interpolation.draw(&registers(3), &unit(batch), None, true);
+-            let model = interpolation.draw(&registers(4), &unit(model), None, true);
++            let batch = interpolation.draw(&registers(3), &unit(batch), None, true, || false);
++            let model = interpolation.draw(&registers(4), &unit(model), None, true, || false);
+             for between in [batch, model].into_iter().flatten() {
+                 interpolation.give_back(between);
+             }
+@@ -444,7 +462,7 @@ mod tests {
+         let jumps: Vec<(u32, u32)> = [0.0, 0.0, 5.0, 5.0, 10.0, 10.0, 15.0]
+             .into_iter()
+             .map(|x| {
+-                if let Some(between) = interpolation.draw(&registers(3), &unit(x), None, true) {
++                if let Some(between) = interpolation.draw(&registers(3), &unit(x), None, true, || false) {
+                     interpolation.give_back(between);
+                 }
+                 let matches = interpolation.frame_done();
+@@ -458,13 +476,13 @@ mod tests {
+     #[test]
+     fn draws_drawn_the_other_way_round_match_the_nearest() {
+         let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers(3), &unit(-3.7), None, true);
+-        interpolation.draw(&registers(3), &unit(3.7), None, true);
++        interpolation.draw(&registers(3), &unit(-3.7), None, true, || false);
++        interpolation.draw(&registers(3), &unit(3.7), None, true, || false);
+         interpolation.frame_done();
+-        let right = interpolation.draw(&registers(3), &unit(3.8), None, true).expect("the right eye");
++        let right = interpolation.draw(&registers(3), &unit(3.8), None, true, || false).expect("the right eye");
+         assert!((right[0][3] - 3.75).abs() < 1e-6);
+         interpolation.give_back(right);
+-        let left = interpolation.draw(&registers(3), &unit(-3.6), None, true).expect("the left eye");
++        let left = interpolation.draw(&registers(3), &unit(-3.6), None, true, || false).expect("the left eye");
+         assert!((left[0][3] + 3.65).abs() < 1e-6);
+         interpolation.give_back(left);
+         assert_eq!(interpolation.frame_done(), Matches { draws: 2, matched: 2, moved: 2, jumped: 0, jumping: 0 });
+@@ -475,16 +493,16 @@ mod tests {
+     #[test]
+     fn jumps_are_not_drawn_in_between() {
+         let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers(3), &unit(100.0), None, true);
+-        interpolation.draw(&registers(4), &unit(0.0), None, true);
++        interpolation.draw(&registers(3), &unit(100.0), None, true, || false);
++        interpolation.draw(&registers(4), &unit(0.0), None, true, || false);
+         interpolation.frame_done();
+-        let between = interpolation.draw(&registers(3), &unit(120.0), None, true).expect("a fifth of its distance");
++        let between = interpolation.draw(&registers(3), &unit(120.0), None, true, || false).expect("a fifth of its distance");
+         interpolation.give_back(between);
+-        assert!(interpolation.draw(&registers(4), &unit(1.0), None, true).is_none(), "a flag flipped");
++        assert!(interpolation.draw(&registers(4), &unit(1.0), None, true, || false).is_none(), "a flag flipped");
+         let matches = interpolation.frame_done();
+         assert_eq!(matches, Matches { draws: 2, matched: 2, moved: 1, jumped: 1, jumping: 0 });
+         assert!(!matches.smooth());
+-        interpolation.draw(&registers(3), &unit(200.0), None, true);
++        interpolation.draw(&registers(3), &unit(200.0), None, true, || false);
+         assert_eq!(interpolation.frame_done().jumped, 1, "five sixths of its distance");
+     }
+ 
+@@ -493,10 +511,10 @@ mod tests {
+     fn geometry_shaders_are_drawn_as_they_are() {
+         let mut interpolation = Interpolation::default();
+         let geometry = unit(0.0);
+-        interpolation.draw(&registers(3), &unit(0.0), Some(&geometry), true);
++        interpolation.draw(&registers(3), &unit(0.0), Some(&geometry), true, || false);
+         interpolation.frame_done();
+-        assert!(interpolation.draw(&registers(3), &unit(0.2), None, true).is_none(), "no geometry stage");
+-        assert!(interpolation.draw(&registers(3), &unit(0.2), Some(&geometry), true).is_none());
++        assert!(interpolation.draw(&registers(3), &unit(0.2), None, true, || false).is_none(), "no geometry stage");
++        assert!(interpolation.draw(&registers(3), &unit(0.2), Some(&geometry), true, || false).is_none());
+         assert_eq!(interpolation.frame_done(), Matches { draws: 2, matched: 1, moved: 0, jumped: 0, jumping: 0 });
+     }
+ 
+@@ -522,16 +540,16 @@ mod tests {
+             unit
+         };
+         let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers, &at(0.0, 0.25), None, true);
++        interpolation.draw(&registers, &at(0.0, 0.25), None, true, || false);
+         interpolation.frame_done();
+-        let between = interpolation.draw(&registers, &at(0.4, 0.5), None, true).expect("moved");
++        let between = interpolation.draw(&registers, &at(0.4, 0.5), None, true, || false).expect("moved");
+         assert_eq!(between[0], [1.0, 0.0, 0.0, 0.2]);
+         assert_eq!(between[1], [0.5, 0.0, 0.0, 0.0], "the next sprite, not half of each");
+         interpolation.give_back(between);
+         interpolation.frame_done();
+-        assert!(interpolation.draw(&registers, &at(0.4, 0.75), None, true).is_none(), "only the sprite changed");
++        assert!(interpolation.draw(&registers, &at(0.4, 0.75), None, true, || false).is_none(), "only the sprite changed");
+         interpolation.frame_done();
+-        assert!(interpolation.draw(&registers, &at(0.6, 9.0), None, true).is_some(), "the sprite's jump does not count");
++        assert!(interpolation.draw(&registers, &at(0.6, 9.0), None, true, || false).is_some(), "the sprite's jump does not count");
+     }
+ 
+     /// uniforms the coords may read thru an addr register too (a block holding both a sprite's place and its
+@@ -555,13 +573,13 @@ mod tests {
+             unit
+         };
+         let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers, &at(0.25), None, true);
++        interpolation.draw(&registers, &at(0.25), None, true, || false);
+         interpolation.frame_done();
+-        assert!(interpolation.draw(&registers, &at(0.5), None, true).is_none(), "a step between round values");
++        assert!(interpolation.draw(&registers, &at(0.5), None, true, || false).is_none(), "a step between round values");
+         interpolation.frame_done();
+-        interpolation.draw(&registers, &at(0.3), None, true);
++        interpolation.draw(&registers, &at(0.3), None, true, || false);
+         interpolation.frame_done();
+-        let between = interpolation.draw(&registers, &at(0.4), None, true).expect("a move");
++        let between = interpolation.draw(&registers, &at(0.4), None, true, || false).expect("a move");
+         assert!((between[20][3] - 0.35).abs() < 1e-6);
+     }
+ }
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..fbd3bd7 100644
+index 2b4a1e9..ae73a49 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
 @@ -20,11 +20,13 @@ pub mod shader;
@@ -760,6 +1010,18 @@ index 2b4a1e9..fbd3bd7 100644
          if self.scouting {
              self.prepare_shaders();
              let handed = raster::hand_out(
+@@ -1112,7 +1163,10 @@ impl Gpu {
+         let geometry = self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2;
+         let twins = self.resources.twins();
+         let between = match self.interpolation.as_mut() {
+-            Some(interpolation) => interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
++            Some(interpolation) => {
++                let flat = || raster::draws_flat(&self.internal, &self.vertex_shader);
++                interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins, flat)
++            }
+             None => None,
+         };
+         self.resources.set_pass(if between.is_some() { raster::Pass::Twinned } else { raster::Pass::Real });
 diff --git a/crates/zakuro-gpu/src/raster.rs b/crates/zakuro-gpu/src/raster.rs
 index 97e2f48..f384564 100644
 --- a/crates/zakuro-gpu/src/raster.rs
@@ -834,6 +1096,99 @@ index 617c3c5..b3a3514 100644
                      samplers[unit] = self.sampler(filtering)?;
                      enabled |= 1 << unit;
                  }
+diff --git a/crates/zakuro-gpu/src/shader/mod.rs b/crates/zakuro-gpu/src/shader/mod.rs
+index 01dc563..380f85a 100644
+--- a/crates/zakuro-gpu/src/shader/mod.rs
++++ b/crates/zakuro-gpu/src/shader/mod.rs
+@@ -558,8 +558,10 @@ impl Program {
+     /// in what the program can run from its entry point, one bit each
+     /// the ones read as they are and the ones read thru an addr register, which can be any from the one named on
+     /// the addr registers and the conditions are left out, they pick what runs instead of feeding what it works out
+-    pub(crate) fn uniforms_feeding(&self, entry: u32, outputs: u16) -> (u128, u128) {
+-        let reached = self.reached(entry);
++    /// w/ the bool uniforms as they are, a title's shader for every material skins its vertices or not by one of those,
++    /// and the bones the draw b4 left there place nothing of a draw that doesn't (Sonic Generations' stages)
++    pub(crate) fn uniforms_feeding(&self, entry: u32, bools: u16, outputs: u16) -> (u128, u128) {
++        let reached = self.reached(entry, bools);
+         // outputs 0x00 to 0x0F and temps 0x10 to 0x1F, like both destinations and sources number them
+         let mut wanted = outputs as u32;
+         let (mut uniforms, mut indexed) = (0u128, 0u128);
+@@ -591,9 +593,11 @@ impl Program {
+         }
+     }
+ 
+-    /// the instructions the program can run from its entry point, thru whichever way each branch goes
+-    fn reached(&self, entry: u32) -> Vec<bool> {
++    /// the instructions the program can run from its entry point, the way the bool uniforms send it and thru whichever way
++    /// each other branch goes
++    fn reached(&self, entry: u32, bools: u16) -> Vec<bool> {
+         let mut reached = vec![false; self.ops.len()];
++        let set = |op: &Op| bools & (1 << op.instruction.bool_index()) != 0;
+         let mut walked = std::collections::HashSet::new();
+         let mut ranges = vec![(entry, self.ops.len() as u32)];
+         while let Some((start, end)) = ranges.pop() {
+@@ -607,11 +611,21 @@ impl Program {
+                 let (destination, count) = op.instruction.flow_target();
+                 match op.opcode {
+                     OpCode::End => break,
++                    OpCode::CallU if !set(op) => {}
+                     OpCode::Call | OpCode::CallC | OpCode::CallU => ranges.push((destination, destination + count)),
+-                    OpCode::JmpC | OpCode::JmpU => ranges.push((destination, end)),
++                    OpCode::JmpC => ranges.push((destination, end)),
++                    // the low bit of its count flips the condition, see flow_condition
++                    OpCode::JmpU if set(op) == (count & 1 == 0) => {
++                        ranges.push((destination, end));
++                        break;
++                    }
+                     OpCode::IfC | OpCode::IfU => {
+                         let (then, otherwise, next) = if_ranges(pc, destination, count);
+-                        ranges.extend([then, otherwise]);
++                        match op.opcode {
++                            OpCode::IfU if set(op) => ranges.push(then),
++                            OpCode::IfU => ranges.push(otherwise),
++                            _ => ranges.extend([then, otherwise]),
++                        }
+                         if next <= pc {
+                             break;
+                         }
+@@ -645,8 +659,8 @@ impl ShaderUnit {
+     /// sheet, or a palette where a title's shader for every material keeps such offsets too, is of the second
+     pub(crate) fn uniforms_feeding(&self, outputs: u16, coordinates: u16) -> (u128, u128) {
+         let Some(program) = &self.decoded else { return ((1 << FLOAT_UNIFORMS) - 1, 0) };
+-        let (direct, indexed) = program.uniforms_feeding(self.entry_point, outputs);
+-        let (textured, textured_indexed) = program.uniforms_feeding(self.entry_point, coordinates);
++        let (direct, indexed) = program.uniforms_feeding(self.entry_point, self.bool_uniforms, outputs);
++        let (textured, textured_indexed) = program.uniforms_feeding(self.entry_point, self.bool_uniforms, coordinates);
+         let own = direct | (indexed & !(textured | textured_indexed));
+         (own, indexed & textured_indexed & !textured & !own)
+     }
+@@ -1290,6 +1304,26 @@ mod tests {
+         unit.prepare();
+         let own = ((1 << 30) - 1) & !((1 << 20) - 1);
+         assert_eq!(unit.uniforms_feeding(0b001, 0b100), (own, ((1 << 96) - 1) & !((1 << 30) - 1)));
++        // b0 picks a palette at c[a0.x + 20] or c4 (ifu), b1 jumps over c5 (jmpu), and jumps when it's not set w/ the low bit
++        for (flipped, over) in [(0, 0b10), (1, 0b00)] {
++            let skinned = [
++                (0x27 << 26) | (2 << 10) | 1,
++                arithmetic(dp4, 0x00, 1, 0x20 + 20, 0x00),
++                arithmetic(dp4, 0x00, 0, 0x20 + 4, 0x00),
++                (0x2D << 26) | (1 << 22) | (5 << 10) | flipped,
++                arithmetic(dp4, 0x01, 0, 0x20 + 5, 0x00),
++                end,
++            ];
++            let mut unit = unit_with(&skinned, &[IDENTITY]);
++            unit.prepare();
++            let mut feeding = |bools: u16| {
++                unit.bool_uniforms = bools;
++                unit.uniforms_feeding(0b011, 0).0
++            };
++            assert_eq!(feeding(over), 1 << 4, "not skinned, jumped over");
++            assert_eq!(feeding(over | 1), palette, "skinned");
++            assert_eq!(feeding((over ^ 0b10) | 1), palette | 1 << 5, "not jumped over");
++        }
+     }
+ 
+     /// the batches give exactly what the interpreter gives,
 diff --git a/crates/zakuro-gpu/src/widescreen.rs b/crates/zakuro-gpu/src/widescreen.rs
 new file mode 100644
 index 0000000..389f1aa

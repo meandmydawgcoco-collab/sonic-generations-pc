@@ -1611,15 +1611,16 @@ index 8547446..3a23db8 100644
 +    pulled
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..0208159 100644
+index 301e984..5219b6f 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
-@@ -15,13 +15,15 @@ mod pro_controller;
+@@ -15,13 +15,16 @@ mod pro_controller;
  mod recompile;
  mod report;
  mod settings;
 +mod portable;
 +mod sonic;
++mod stuck;
  mod zig;
  
  use std::path::{Path, PathBuf};
@@ -1631,7 +1632,7 @@ index 301e984..0208159 100644
  use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
  use winit::keyboard::{KeyCode, PhysicalKey};
  use winit::window::{Fullscreen, Window, WindowId};
-@@ -67,7 +69,44 @@ pub fn run(linked: Option<Linked>) {
+@@ -67,7 +70,44 @@ pub fn run(linked: Option<Linked>) {
  
  /// runs the emulator like run does, w/ an overlay over the game
  pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
@@ -1676,7 +1677,7 @@ index 301e984..0208159 100644
  
      let options = match cli::parse() {
          Ok(options) => options,
-@@ -121,6 +160,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -121,6 +161,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          window: None,
          audio: None,
          mouse_down: false,
@@ -1684,7 +1685,7 @@ index 301e984..0208159 100644
          tilting_from: None,
          cursor: (0.0, 0.0),
          last_title_update: Instant::now(),
-@@ -130,6 +170,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -130,6 +171,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          spent: Spent::default(),
          paused: false,
          fast_forward_key: false,
@@ -1693,7 +1694,7 @@ index 301e984..0208159 100644
          fast_forwarding: false,
          focused: true,
          next_shown: Instant::now(),
-@@ -202,6 +244,33 @@ fn show_folder(folder: &Path) {
+@@ -202,6 +245,33 @@ fn show_folder(folder: &Path) {
  }
  
  /// the system's place for a program's data
@@ -1727,7 +1728,30 @@ index 301e984..0208159 100644
  fn default_data_dir() -> Option<PathBuf> {
      let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
      let dir = if cfg!(windows) {
-@@ -425,6 +494,8 @@ struct App {
+@@ -360,6 +430,14 @@ struct Running {
+     frames: u32,
+     counting_since: Instant,
+     fps: f32,
++    /// says in the log what the game's stuck on when it hangs
++    stuck: stuck::Watch,
++}
++
++impl Drop for Running {
++    fn drop(&mut self) {
++        self.stuck.note(&self.system, self.frame, "closing the game");
++    }
+ }
+ 
+ impl Running {
+@@ -374,6 +452,7 @@ impl Running {
+             frames: 0,
+             counting_since: Instant::now(),
+             fps: 0.0,
++            stuck: stuck::Watch::default(),
+         }
+     }
+ 
+@@ -425,6 +504,8 @@ struct App {
      top_shape: settings::TopShape,
      /// the left button is down, and where the pointer is, in window pixels
      mouse_down: bool,
@@ -1736,7 +1760,7 @@ index 301e984..0208159 100644
      /// where the pointer was when the right button went down, it tilts the console while held
      tilting_from: Option<(f32, f32)>,
      cursor: (f32, f32),
-@@ -443,6 +514,10 @@ struct App {
+@@ -443,6 +524,10 @@ struct App {
      paused: bool,
      /// Tab is held down, for fast forward
      fast_forward_key: bool,
@@ -1747,7 +1771,7 @@ index 301e984..0208159 100644
      /// whether the window is in front, for --focus-pad
      focused: bool,
      /// the game runs as fast as it can, its sound left out
-@@ -527,6 +602,9 @@ impl ApplicationHandler for App {
+@@ -527,6 +612,9 @@ impl ApplicationHandler for App {
          }
  
          let size = self.window_size();
@@ -1757,7 +1781,7 @@ index 301e984..0208159 100644
          let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
          if let Some((x, y)) = self.options.at {
              attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
-@@ -547,7 +625,7 @@ impl ApplicationHandler for App {
+@@ -547,7 +635,7 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -1766,7 +1790,7 @@ index 301e984..0208159 100644
                  backend.set_orientation(self.orientation.screen_orientation());
                  backend.set_top_width(self.active.top_shape.width());
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -614,6 +692,29 @@ impl ApplicationHandler for App {
+@@ -614,6 +702,29 @@ impl ApplicationHandler for App {
                  self.touch();
                  self.tilt();
              }
@@ -1796,7 +1820,7 @@ index 301e984..0208159 100644
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -740,6 +841,18 @@ impl App {
+@@ -740,6 +851,18 @@ impl App {
              }
              None => None,
          };
@@ -1815,7 +1839,7 @@ index 301e984..0208159 100644
          let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
          let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
-@@ -794,6 +907,16 @@ impl App {
+@@ -794,6 +917,16 @@ impl App {
          self.keyboard.release();
          self.paused = false;
          self.next_frame = Instant::now();
@@ -1832,7 +1856,7 @@ index 301e984..0208159 100644
          Ok(())
      }
  
-@@ -847,6 +970,18 @@ impl App {
+@@ -847,10 +980,25 @@ impl App {
              // fast forward while it's held
              self.fast_forward_key = pressed && self.game.is_some();
          }
@@ -1851,7 +1875,14 @@ index 301e984..0208159 100644
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
-@@ -858,7 +993,8 @@ impl App {
+                     self.menus.menu_open = !self.menus.menu_open;
++                    if let (true, Some(game)) = (self.menus.menu_open, &mut self.game) {
++                        game.stuck.note(&game.system, game.frame, "the menu was opened");
++                    }
+                     self.keyboard.release();
+                     return;
+                 }
+@@ -858,7 +1006,8 @@ impl App {
                      self.paused = !self.paused;
                      log::info!("{}", if self.paused { "paused" } else { "resumed" });
                  }
@@ -1861,7 +1892,7 @@ index 301e984..0208159 100644
                  KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
-@@ -904,10 +1040,18 @@ impl App {
+@@ -904,10 +1053,18 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -1883,7 +1914,7 @@ index 301e984..0208159 100644
              return;
          };
          let x = self.cursor.0 - bottom.x;
-@@ -1036,8 +1180,24 @@ impl App {
+@@ -1036,8 +1193,24 @@ impl App {
          }
      }
  
@@ -1908,7 +1939,7 @@ index 301e984..0208159 100644
          if let Some(backend) = &mut self.backend {
              backend.set_top_width(self.active.top_shape.width());
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -1049,8 +1209,12 @@ impl App {
+@@ -1049,8 +1222,12 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -1922,7 +1953,7 @@ index 301e984..0208159 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1066,7 +1230,12 @@ impl App {
+@@ -1066,7 +1243,12 @@ impl App {
  
      /// the window size that fits the screens at the chosen scale
      fn window_size(&self) -> winit::dpi::Size {
@@ -1936,7 +1967,7 @@ index 301e984..0208159 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
-@@ -1136,6 +1305,10 @@ impl App {
+@@ -1136,6 +1318,10 @@ impl App {
          if let Some(game) = self.library.games.iter().find(|game| game.path == wanted.path) {
              let update = game.update.as_ref().map(|update| update.path.as_path());
              self.jobs.push(Job::start(&game.path, update, game.program_id, &game.name, self.data_dir.as_deref(), toolchain));
@@ -1947,7 +1978,7 @@ index 301e984..0208159 100644
          }
      }
  
-@@ -1357,7 +1530,9 @@ impl App {
+@@ -1357,7 +1543,9 @@ impl App {
          let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
          let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
@@ -1958,7 +1989,7 @@ index 301e984..0208159 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1450,12 +1625,28 @@ impl App {
+@@ -1450,12 +1638,29 @@ impl App {
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
              None => self.gamepads.apply(self.keyboard.state()),
          };
@@ -1972,6 +2003,7 @@ index 301e984..0208159 100644
          }
          game.system.set_input(input);
          let outcome = game.system.run_frame();
++        game.stuck.frame(&game.system);
 +        // the remaster layout looks at the bottom screen every 4 frames: a stage shows the top screen alone
 +        let sonic_title = game.system.title.as_ref().is_some_and(|title| sonic::is_sonic(Some(title.program_id())));
 +        if sonic_title && self.layout == settings::Screens::Remaster && game.frame % 4 == 0 {
@@ -1987,7 +2019,7 @@ index 301e984..0208159 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1700,12 +1891,25 @@ impl App {
+@@ -1700,12 +1905,25 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
@@ -3194,6 +3226,89 @@ index 0000000..91ab44e
 +        assert_eq!(cleared.pixels[(80 - BAR[1]) * 320 + 1].a(), 0);
 +        assert!(cleared.pixels[(88 - BAR[1]) * 320 + 100].a() > 200);
 +        assert!(at(100, 88).a() > 200);
++    }
++}
+diff --git a/crates/zakuro/src/stuck.rs b/crates/zakuro/src/stuck.rs
+new file mode 100644
+index 0000000..6e98114
+--- /dev/null
++++ b/crates/zakuro/src/stuck.rs
+@@ -0,0 +1,77 @@
++//! what a game that hangs is stuck on, written to the log so a player's report has it
++//! a freeze is no fault, the game's threads just wait for something that never comes, so nothing else says a word about it
++
++use zakuro_core::System;
++
++/// refreshes w/o a single draw or transfer till a game counts as stuck, 10 s
++const QUIET: u32 = 600;
++/// refreshes between two notes the player's doing brings (the menu opened)
++const APART: u64 = 600;
++
++#[derive(Default)]
++pub struct Watch {
++    /// the draws and transfers there were when the picture last moved
++    seen: u64,
++    quiet: u32,
++    noted: Option<u64>,
++}
++
++impl Watch {
++    /// call once a refresh, true when the game just got stuck
++    fn stuck(&mut self, work: u64) -> bool {
++        if work != self.seen {
++            self.seen = work;
++            self.quiet = 0;
++            return false;
++        }
++        self.quiet = self.quiet.saturating_add(1);
++        self.quiet == QUIET
++    }
++
++    pub fn frame(&mut self, system: &System) {
++        let was = self.quiet;
++        if self.stuck(system.gpu.draw_calls + system.gpu.transfers) {
++            log::warn!("the game has drawn nothing for {} seconds, what its threads do:", QUIET / 60);
++            note(system);
++        } else if was >= QUIET && self.quiet == 0 {
++            log::info!("the game draws again, after {} seconds", was / 60);
++        }
++    }
++
++    /// what the threads do now, for a game that hangs but still draws
++    pub fn note(&mut self, system: &System, frame: u64, why: &str) {
++        if self.noted.is_some_and(|last| frame.saturating_sub(last) < APART) {
++            return;
++        }
++        self.noted = Some(frame);
++        log::info!("{why} at frame {frame}, what the game's threads do:");
++        note(system);
++    }
++}
++
++fn note(system: &System) {
++    log::info!("  tick {}, running at 0x{:08X}", system.cpu.cycles, system.cpu.current_pc());
++    for thread in &system.kernel.threads {
++        let does = system.kernel.describe_wait(thread.id);
++        if does == "Dead" {
++            continue;
++        }
++        let regs = &thread.context.regs;
++        log::info!("  {} (priority {}): {does}, at 0x{:08X} from 0x{:08X}", thread.name, thread.priority, regs[15], regs[14]);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_still_game_is_noted_once() {
++        let mut watch = Watch::default();
++        assert!(!watch.stuck(5));
++        assert_eq!((0..QUIET * 3).filter(|_| watch.stuck(5)).count(), 1);
++        // it moves and hangs again, that's another one
++        assert!(!watch.stuck(6));
++        assert_eq!((0..QUIET * 3).filter(|_| watch.stuck(6)).count(), 1);
 +    }
 +}
 diff --git a/crates/zakuro/src/zig.rs b/crates/zakuro/src/zig.rs

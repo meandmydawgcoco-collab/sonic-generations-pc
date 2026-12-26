@@ -1256,7 +1256,7 @@ index 8547446..3a23db8 100644
 +    pulled
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..be96ed3 100644
+index 301e984..0208159 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -15,13 +15,15 @@ mod pro_controller;
@@ -1441,7 +1441,43 @@ index 301e984..be96ed3 100644
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -847,6 +948,18 @@ impl App {
+@@ -740,6 +841,18 @@ impl App {
+             }
+             None => None,
+         };
++        // the recompiled code may be in the user's own folder, from b4 RecompLauncher or portable mode
++        let program_id = zakuro_fs::Title::load(path).ok().map(|title| title.program_id());
++        if let (Some(id), true) = (program_id, config.find_recompiled) {
++            portable::bring_library(id, std::fs::metadata(path).map_or(0, |meta| meta.len()));
++        }
++        // what an earlier version left behind
++        if let (Some(id), false) = (program_id, self.jobs.iter().any(|job| !job.stage().finished())) {
++            if let Some(library) = zakuro_core::recompiled::installed(id) {
++                std::thread::spawn(move || recompile::tidy(&library, id));
++            }
++        }
++        let missing = config.find_recompiled && program_id.is_some_and(|id| zakuro_core::recompiled::installed(id).is_none());
+         let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
+         // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
+@@ -794,6 +907,16 @@ impl App {
+         self.keyboard.release();
+         self.paused = false;
+         self.next_frame = Instant::now();
++        // started from a launcher that lost the recompiled code: it's made again while the game's played, the slow way till then
++        if let (true, Some(program_id), true, None) = (missing, program_id, self.options.rom.is_some(), self.options.headless) {
++            self.recompile(vec![Wanted { program_id, path: path.to_owned() }], false);
++            if self.jobs.iter().any(|job| job.program_id == program_id && !job.stage().finished()) {
++                log::info!("the recompiled code is missing, making it again in the background");
++                self.menus.message = Some(
++                    "The game's code isn't converted for this PC yet, so the game runs slowly for now. That's happening in the background, once, and takes about 15 minutes. You can play meanwhile, or press Esc to see how far it is.".to_owned(),
++                );
++            }
++        }
+         Ok(())
+     }
+ 
+@@ -847,6 +970,18 @@ impl App {
              // fast forward while it's held
              self.fast_forward_key = pressed && self.game.is_some();
          }
@@ -1460,7 +1496,7 @@ index 301e984..be96ed3 100644
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
-@@ -858,7 +971,8 @@ impl App {
+@@ -858,7 +993,8 @@ impl App {
                      self.paused = !self.paused;
                      log::info!("{}", if self.paused { "paused" } else { "resumed" });
                  }
@@ -1470,7 +1506,7 @@ index 301e984..be96ed3 100644
                  KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
-@@ -904,10 +1018,18 @@ impl App {
+@@ -904,10 +1040,18 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -1492,7 +1528,7 @@ index 301e984..be96ed3 100644
              return;
          };
          let x = self.cursor.0 - bottom.x;
-@@ -1036,8 +1158,24 @@ impl App {
+@@ -1036,8 +1180,24 @@ impl App {
          }
      }
  
@@ -1517,7 +1553,7 @@ index 301e984..be96ed3 100644
          if let Some(backend) = &mut self.backend {
              backend.set_top_width(self.active.top_shape.width());
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -1049,8 +1187,12 @@ impl App {
+@@ -1049,8 +1209,12 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -1531,7 +1567,7 @@ index 301e984..be96ed3 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1066,7 +1208,12 @@ impl App {
+@@ -1066,7 +1230,12 @@ impl App {
  
      /// the window size that fits the screens at the chosen scale
      fn window_size(&self) -> winit::dpi::Size {
@@ -1545,7 +1581,18 @@ index 301e984..be96ed3 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
-@@ -1357,7 +1504,9 @@ impl App {
+@@ -1136,6 +1305,10 @@ impl App {
+         if let Some(game) = self.library.games.iter().find(|game| game.path == wanted.path) {
+             let update = game.update.as_ref().map(|update| update.path.as_path());
+             self.jobs.push(Job::start(&game.path, update, game.program_id, &game.name, self.data_dir.as_deref(), toolchain));
++        } else if let Some(game) = self.game.as_ref().filter(|game| game.path == wanted.path) {
++            // one from the command line isn't in the library
++            let update = library::addons_beside(&wanted.path).and_then(|(update, _, _)| update).map(|update| update.path);
++            self.jobs.push(Job::start(&wanted.path, update.as_deref(), wanted.program_id, &game.name, self.data_dir.as_deref(), toolchain));
+         }
+     }
+ 
+@@ -1357,7 +1530,9 @@ impl App {
          let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
          let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
@@ -1556,7 +1603,7 @@ index 301e984..be96ed3 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1450,12 +1599,28 @@ impl App {
+@@ -1450,12 +1625,28 @@ impl App {
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
              None => self.gamepads.apply(self.keyboard.state()),
          };
@@ -1585,7 +1632,7 @@ index 301e984..be96ed3 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1700,12 +1865,25 @@ impl App {
+@@ -1700,12 +1891,25 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
@@ -1658,10 +1705,10 @@ index d3478f8..5fe3a87 100644
  fn stereo_3d(ui: &mut egui::Ui, value: &mut Stereo3d) {
 diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
 new file mode 100644
-index 0000000..0c6b2a1
+index 0000000..28fed42
 --- /dev/null
 +++ b/crates/zakuro/src/portable.rs
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,90 @@
 +//! portable mode: a folder named `portable` next to the program gets everything Zakuro writes, settings, saves,
 +//! save states, mods, logs, the shader cache, the recompiled game, downloaded tools and temp files, instead of
 +//! the user's own folders (%APPDATA%, %LOCALAPPDATA% and %TEMP% on Windows, ~/.config, ~/.local/share,
@@ -1675,6 +1722,38 @@ index 0000000..0c6b2a1
 +
 +/// the name of the folder next to the program that turns portable mode on
 +pub const FOLDER: &str = "portable";
++
++/// the user's own folder for data, b4 setup pointed everything somewhere else
++static USUAL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
++
++/// a game recompiled b4, started w/o RecompLauncher or portable mode, needs no new recompile in this folder:
++/// its library is copied over when there's none here and it was made from a game file of this size. true when it was
++pub fn bring_library(program_id: u64, game_size: u64) -> bool {
++    let Some(usual) = USUAL.get() else { return false };
++    let Some(here) = zakuro_core::recompiled::library_path(program_id).filter(|here| !here.exists()) else { return false };
++    let Some((name, folder)) = here.file_name().zip(here.parent()) else { return false };
++    let there = usual.join("3dsrecomp").join(name);
++    let made_from = std::fs::read_to_string(there.with_extension("built-with")).unwrap_or_default();
++    if there == here || !made_from.contains(&format!("|game {game_size}|")) || zakuro_core::recompiled::outdated(&there) {
++        return false;
++    }
++    let copy = || -> std::io::Result<()> {
++        std::fs::create_dir_all(folder)?;
++        for extension in ["hints", "built-with"] {
++            let _ = std::fs::copy(there.with_extension(extension), here.with_extension(extension));
++        }
++        // whole or not at all
++        let partial = here.with_extension("copying");
++        std::fs::copy(&there, &partial)?;
++        std::fs::rename(&partial, &here)?;
++        std::fs::write(folder.join("recompiled.done"), format!("{program_id:016X}"))
++    };
++    match copy() {
++        Ok(()) => log::info!("copied the recompiled code from {}", there.display()),
++        Err(error) => log::warn!("could not copy the recompiled code from {}, {error}", there.display()),
++    }
++    here.exists()
++}
 +
 +/// the folder RecompLauncher gives a game for everything it writes ({data}), when it started Zakuro. it wins over
 +/// portable mode, as RecompLauncher's guide asks
@@ -1709,6 +1788,9 @@ index 0000000..0c6b2a1
 +    } else {
 +        (&["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"], &["TMPDIR"])
 +    };
++    if let Some(usual) = std::env::var_os(places[0]).filter(|usual| !usual.is_empty()) {
++        let _ = USUAL.set(PathBuf::from(usual));
++    }
 +    for name in places {
 +        std::env::set_var(name, &dir);
 +    }
@@ -2025,13 +2107,49 @@ index 76f13aa..10f8f67 100644
      fn pro_controllers_are_told_by_ids_or_name() {
          assert!(is_pro_controller(Some(NINTENDO), Some(PRO_CONTROLLER), "Wireless Gamepad"));
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
-index 6d8b6b7..4b99572 100644
+index 6d8b6b7..7a9edf1 100644
 --- a/crates/zakuro/src/recompile.rs
 +++ b/crates/zakuro/src/recompile.rs
-@@ -150,6 +150,73 @@ impl Job {
+@@ -115,6 +115,11 @@ impl Job {
+                 let build = AssertUnwindSafe(|| recompile(&rom, update.as_deref(), program_id, &game, data_dir.as_deref(), compiler, &stop, &events));
+                 std::panic::catch_unwind(build).unwrap_or_else(|_| Err("Zakuro hit a bug recompiling it, please report it".to_owned()))
+             });
++            // one w/o mods is what the command line's build makes
++            let modded = data_dir.as_deref().is_some_and(|data_dir| zakuro_core::mods::present(data_dir, program_id));
++            if let (Ok(library), false) = (&result, modded) {
++                finished(library, program_id, &built_from(&rom, update.as_deref()));
++            }
+             if let Ok(mut state) = progress.lock() {
+                 state.stage = match result {
+                     Ok(_) => Stage::Done,
+@@ -150,6 +155,91 @@ impl Job {
      }
  }
  
++/// what a library's built from, kept beside it
++fn built_from(rom: &Path, update: Option<&Path>) -> String {
++    let size = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
++    format!("zakuro {}|game {}|update {}", env!("CARGO_PKG_VERSION"), size(rom), update.map_or(0, size))
++}
++
++/// notes beside a finished library what it's from, and that it's there: one name whatever the game's region,
++/// for launchers that check a file is there (RecompLauncher's "done")
++fn finished(library: &Path, program_id: u64, from: &str) {
++    let _ = std::fs::write(library.with_extension("built-with"), from);
++    let _ = std::fs::write(library.with_file_name("recompiled.done"), format!("{program_id:016X}"));
++    tidy(library, program_id);
++}
++
++/// takes away the C and object files a finished library was made from, a few hundred MB nothing reads again
++pub fn tidy(library: &Path, program_id: u64) {
++    let made_from = library.with_file_name(format!("{program_id:016X}"));
++    if library.is_file() && made_from.join("code000.c").is_file() {
++        if let Err(error) = std::fs::remove_dir_all(&made_from) {
++            log::warn!("could not take away {}, {error}", made_from.display());
++        }
++    }
++}
++
 +/// recompiles the game at rom right here, w/ the update found beside it, for the command line
 +pub fn now(rom: &Path, given: Option<&Path>, download_compiler: bool) -> Result<(), String> {
 +    let program_id = zakuro_fs::Title::load(rom).map_err(|error| error.to_string())?.program_id();
@@ -2039,13 +2157,13 @@ index 6d8b6b7..4b99572 100644
 +    let update = given.map(Path::to_owned).or_else(beside);
 +    println!("recompiling {program_id:016X}, update: {update:?}");
 +    // what it's built from, kept beside the library: the same again needs no new build (RecompLauncher runs this after every release)
-+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
-+    let from = format!("zakuro {}|game {}|update {}", env!("CARGO_PKG_VERSION"), size(rom), update.as_deref().map_or(0, size));
++    let from = built_from(rom, update.as_deref());
 +    let installed = zakuro_core::recompiled::library_path(program_id);
 +    let stamp = installed.as_ref().map(|dll| dll.with_extension("built-with"));
 +    if let (Some(dll), Some(stamp)) = (&installed, &stamp) {
 +        if dll.exists() && std::fs::read_to_string(stamp).is_ok_and(|was| was == from) {
 +            println!("progress 1 Already built");
++            tidy(dll, program_id);
 +            if let Some(done) = dll.parent().map(|dir| dir.join("recompiled.done")) {
 +                let _ = std::fs::write(done, format!("{program_id:016X}"));
 +            }
@@ -2088,13 +2206,7 @@ index 6d8b6b7..4b99572 100644
 +    let stop = AtomicBool::new(false);
 +    let path = recompile(rom, update.as_deref(), program_id, "game", None, compiler, &stop, &events)?;
 +    println!("installed {}", path.display());
-+    if let Some(stamp) = path.parent().map(|dir| dir.join(format!("{program_id:016X}.built-with"))) {
-+        let _ = std::fs::write(stamp, &from);
-+    }
-+    // one name whatever the game's region, for launchers that check a file is there (RecompLauncher's "done")
-+    if let Some(done) = path.parent().map(|dir| dir.join("recompiled.done")) {
-+        let _ = std::fs::write(done, format!("{program_id:016X}"));
-+    }
++    finished(&path, program_id, &from);
 +    println!("progress 1 Done");
 +    Ok(())
 +}

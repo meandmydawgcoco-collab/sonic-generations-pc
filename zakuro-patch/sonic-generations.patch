@@ -2723,10 +2723,10 @@ index 5f8d429..5db3cb0 100644
 +pub const HDR_WHITE: std::ops::RangeInclusive<i32> = 80..=1000;
 diff --git a/crates/zakuro/src/sonic.rs b/crates/zakuro/src/sonic.rs
 new file mode 100644
-index 0000000..f625c4e
+index 0000000..4922cf7
 --- /dev/null
 +++ b/crates/zakuro/src/sonic.rs
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,638 @@
 +//! Sonic Generations (3DS) extras, on only for its titles: the intro logos skipped (run at full speed, muted),
 +//! an instant stage restart key (the pause menu's own Restart, pressed for the player), and a speedrun timer
 +//! in the corner. Nothing here reads or writes the game's memory: it only presses the game's own buttons.
@@ -2802,7 +2802,8 @@ index 0000000..f625c4e
 +
 +/// the one-screen remaster layout's look at the bottom screen: in a stage it holds the lives counter and the START → GOAL
 +/// bar, which get drawn small over the top screen's top edge while the top screen shows alone. menus, the pause menu
-+/// (it's on the bottom screen), bosses and anything else without the bar keep both screens. a race against a rival has a bar too, w/ both heads on it
++/// (it's on the bottom screen) and anything else without a bar keep both screens. a race against a rival has a bar too, w/ both heads on it,
++/// and a big boss has its health
 +#[derive(Default)]
 +pub struct Hud {
 +    /// in a stage, the top screen alone
@@ -2831,6 +2832,8 @@ index 0000000..f625c4e
 +const BAR: [usize; 4] = [0, 64, 320, 50];
 +/// a race against a rival (Metal Sonic, say): START and GOAL w/ both heads between them
 +const RACE: [usize; 4] = [0, 64, 320, 62];
++/// a big boss's health bar w/ its name under it (Big Arm, Biolizard, Egg Emperor, Time Eater)
++const BOSS: [usize; 4] = [28, 66, 264, 70];
 +/// the ? button at the bottom middle, it pops in and pulses, at its biggest about 70 across
 +const HINT: [usize; 4] = [117, 160, 80, 80];
 +/// where a touch presses it
@@ -2915,6 +2918,40 @@ index 0000000..f625c4e
 +        && count(6..70, 84..102, &blue) >= 100
 +        && count(254..314, 84..102, &red) >= 100
 +        && count(148..172, 14..33, &|r, g, b| r.max(g).max(b) < 50) >= 100
++}
++
++/// whether the bottom screen shows a big boss's health bar: its black frame from end to end w/ the plain grey background
++/// at both sides. the red in it isn't looked at, it shrinks as the boss gets hit
++pub fn in_boss(bottom: &[u8]) -> bool {
++    if bottom.len() < WIDTH * 240 * 4 {
++        return false;
++    }
++    let share = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, test: &dyn Fn(u8, u8, u8) -> bool| {
++        let all = xs.len() * ys.len();
++        let hits = xs
++            .flat_map(|x| ys.clone().map(move |y| (y * WIDTH + x) * 4))
++            .filter(|&i| test(bottom[i], bottom[i + 1], bottom[i + 2]))
++            .count();
++        hits as f32 / all as f32
++    };
++    let black = |r: u8, g: u8, b: u8| r.max(g).max(b) < 40;
++    let grey = |r: u8, g: u8, b: u8| r.max(g).max(b) - r.min(g).min(b) <= 8 && (200..=247).contains(&r);
++    share(42..278, 87..90, &black) >= 0.95
++        && share(42..50, 82..108, &black) >= 0.9
++        && share(268..276, 82..108, &black) >= 0.9
++        && share(4..26, 76..108, &grey) >= 0.95
++        && share(296..316, 76..108, &grey) >= 0.95
++}
++
++/// the boss's bar cut out, w/o the background's star that reaches in at its lower right
++fn cut_boss(bottom: &[u8]) -> egui::ColorImage {
++    let mut bar = cut(bottom, BOSS);
++    for y in 52..BOSS[3] {
++        for x in 205..BOSS[2] {
++            bar.pixels[y * BOSS[2] + x] = egui::Color32::TRANSPARENT;
++        }
++    }
++    bar
 +}
 +
 +/// the race's bar cut out like the stage's, w/o what the corners hold above START and GOAL
@@ -3010,9 +3047,16 @@ index 0000000..f625c4e
 +    /// the screens show changes
 +    pub fn update(&mut self, bottom: &[u8], top: impl FnOnce() -> Vec<u8>) -> bool {
 +        let race = in_race(bottom);
-+        let stage = race || in_stage(bottom);
++        let boss = !race && in_boss(bottom);
++        let stage = race || boss || in_stage(bottom);
 +        if stage {
-+            let bar = if race { cut_race(bottom) } else { clear_black(cut(bottom, BAR)) };
++            let bar = if race {
++                cut_race(bottom)
++            } else if boss {
++                cut_boss(bottom)
++            } else {
++                clear_black(cut(bottom, BAR))
++            };
 +            self.pending = Some((cut(bottom, LIVES), bar));
 +        }
 +        self.hint = stage && hint_shown(bottom);
@@ -3191,6 +3235,31 @@ index 0000000..f625c4e
 +        // the corner above START is gone, START itself is there
 +        assert_eq!((bar.size, bar.pixels[0].a()), ([320, 62], 0));
 +        assert!(bar.pixels[30 * 320 + 30].a() > 0);
++    }
++
++    #[test]
++    fn a_big_boss_is_a_stage_down_to_its_last_health() {
++        let mut screen = vec![225u8; WIDTH * 240 * 4];
++        let mut paint = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, rgb: [u8; 3]| {
++            for y in ys {
++                for x in xs.clone() {
++                    screen[(y * WIDTH + x) * 4..][..3].copy_from_slice(&rgb);
++                }
++            }
++        };
++        paint(38..282, 80..112, [0, 0, 0]);
++        paint(56..264, 91..104, [255, 0, 0]);
++        paint(80..264, 91..104, [0, 0, 0]);
++        assert!(in_boss(&screen) && !in_race(&screen) && !in_stage(&screen));
++        let mut hud = Hud::default();
++        hud.update(&screen, Vec::new);
++        assert!(hud.update(&screen, Vec::new) && hud.stage);
++        let (_, bar) = hud.pending.unwrap();
++        // the background's gone, the black frame isn't
++        assert_eq!((bar.size, bar.pixels[0].a()), ([264, 70], 0));
++        assert!(bar.pixels[25 * 264 + 20].a() > 0);
++        // a stage, its pause menu's yellow box, a black or an empty screen are none
++        assert!(!in_boss(&stage_screen()) && !in_boss(&vec![0; WIDTH * 240 * 4]) && !in_boss(&[]));
 +    }
 +
 +    /// the top screen w/ PAUSE across its middle: rows of white letters in black, the rest the dimmed stage

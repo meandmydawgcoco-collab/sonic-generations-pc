@@ -2723,10 +2723,10 @@ index 5f8d429..5db3cb0 100644
 +pub const HDR_WHITE: std::ops::RangeInclusive<i32> = 80..=1000;
 diff --git a/crates/zakuro/src/sonic.rs b/crates/zakuro/src/sonic.rs
 new file mode 100644
-index 0000000..91ab44e
+index 0000000..f625c4e
 --- /dev/null
 +++ b/crates/zakuro/src/sonic.rs
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,569 @@
 +//! Sonic Generations (3DS) extras, on only for its titles: the intro logos skipped (run at full speed, muted),
 +//! an instant stage restart key (the pause menu's own Restart, pressed for the player), and a speedrun timer
 +//! in the corner. Nothing here reads or writes the game's memory: it only presses the game's own buttons.
@@ -2802,7 +2802,7 @@ index 0000000..91ab44e
 +
 +/// the one-screen remaster layout's look at the bottom screen: in a stage it holds the lives counter and the START → GOAL
 +/// bar, which get drawn small over the top screen's top edge while the top screen shows alone. menus, the pause menu
-+/// (it's on the bottom screen), bosses and anything else without the bar keep both screens
++/// (it's on the bottom screen), bosses and anything else without the bar keep both screens. a race against a rival has a bar too, w/ both heads on it
 +#[derive(Default)]
 +pub struct Hud {
 +    /// in a stage, the top screen alone
@@ -2829,6 +2829,8 @@ index 0000000..91ab44e
 +const LIVES: [usize; 4] = [127, 38, 67, 23];
 +/// the START → GOAL bar, Sonic's head on it included
 +const BAR: [usize; 4] = [0, 64, 320, 50];
++/// a race against a rival (Metal Sonic, say): START and GOAL w/ both heads between them
++const RACE: [usize; 4] = [0, 64, 320, 62];
 +/// the ? button at the bottom middle, it pops in and pulses, at its biggest about 70 across
 +const HINT: [usize; 4] = [117, 160, 80, 80];
 +/// where a touch presses it
@@ -2892,6 +2894,38 @@ index 0000000..91ab44e
 +    let red = count(262..316, &|(r, g, b)| r > 180 && g < 90 && b < 90);
 +    let blue = count(4..60, &|(r, _, b)| b > 180 && r < 140);
 +    edge >= 92 && red >= 40 && blue >= 40
++}
++
++/// whether the bottom screen shows a race against a rival: START and GOAL in thick yellow outlines and the black VS
++/// between the names at the top. its bar has no yellow edge, so it isn't in_stage's
++pub fn in_race(bottom: &[u8]) -> bool {
++    if bottom.len() < WIDTH * 240 * 4 {
++        return false;
++    }
++    let count = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, test: &dyn Fn(u8, u8, u8) -> bool| {
++        xs.flat_map(|x| ys.clone().map(move |y| (y * WIDTH + x) * 4))
++            .filter(|&i| test(bottom[i], bottom[i + 1], bottom[i + 2]))
++            .count()
++    };
++    let yellow = |r: u8, g: u8, b: u8| r > 200 && g > 200 && b < 110;
++    let red = |r: u8, g: u8, b: u8| r > 180 && g < 90 && b < 90;
++    let blue = |r: u8, _: u8, b: u8| b > 180 && r < 140;
++    count(2..74, 80..107, &yellow) >= 150
++        && count(250..318, 80..107, &yellow) >= 150
++        && count(6..70, 84..102, &blue) >= 100
++        && count(254..314, 84..102, &red) >= 100
++        && count(148..172, 14..33, &|r, g, b| r.max(g).max(b) < 50) >= 100
++}
++
++/// the race's bar cut out like the stage's, w/o what the corners hold above START and GOAL
++fn cut_race(bottom: &[u8]) -> egui::ColorImage {
++    let mut bar = clear_black(cut(bottom, RACE));
++    for y in 0..15 {
++        for x in (0..70).chain(250..WIDTH) {
++            bar.pixels[y * RACE[2] + x] = egui::Color32::TRANSPARENT;
++        }
++    }
++    bar
 +}
 +
 +/// the console's top screen, at its own shape
@@ -2975,9 +3009,11 @@ index 0000000..91ab44e
 +    /// a look at the bottom screen, and the top one (read only out of a stage) for the pause menu, true when what
 +    /// the screens show changes
 +    pub fn update(&mut self, bottom: &[u8], top: impl FnOnce() -> Vec<u8>) -> bool {
-+        let stage = in_stage(bottom);
++        let race = in_race(bottom);
++        let stage = race || in_stage(bottom);
 +        if stage {
-+            self.pending = Some((cut(bottom, LIVES), clear_black(cut(bottom, BAR))));
++            let bar = if race { cut_race(bottom) } else { clear_black(cut(bottom, BAR)) };
++            self.pending = Some((cut(bottom, LIVES), bar));
 +        }
 +        self.hint = stage && hint_shown(bottom);
 +        if self.hint {
@@ -3052,7 +3088,7 @@ index 0000000..91ab44e
 +            egui::Rect::from_min_size(top.min + egui::vec2(x * scale, y * scale), egui::vec2(width * scale, height * scale))
 +        };
 +        let (bar_width, lives_width) = (168.0, 50.0);
-+        let bar_at = place(top_width / 2.0 - bar_width / 2.0 + 20.0, 1.0, bar_width, bar_width * BAR[3] as f32 / BAR[2] as f32);
++        let bar_at = place(top_width / 2.0 - bar_width / 2.0 + 20.0, 1.0, bar_width, bar_width * bar.aspect_ratio().recip());
 +        let lives_at = place(top_width - lives_width - 4.0, 5.0, lives_width, lives_width * LIVES[3] as f32 / LIVES[2] as f32);
 +        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("sonic hud")));
 +        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -3123,6 +3159,38 @@ index 0000000..91ab44e
 +        assert!(!hud.update(&stage, top) && hud.stage);
 +        assert!(!hud.update(&menu, top));
 +        assert!(hud.update(&menu, top) && !hud.stage);
++    }
++
++    #[test]
++    fn a_race_against_a_rival_is_a_stage() {
++        let mut screen = vec![225u8; WIDTH * 240 * 4];
++        let mut paint = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, rgb: [u8; 3]| {
++            for y in ys {
++                for x in xs.clone() {
++                    screen[(y * WIDTH + x) * 4..][..3].copy_from_slice(&rgb);
++                }
++            }
++        };
++        paint(4..72, 81..106, [255, 245, 0]);
++        paint(8..68, 86..101, [30, 130, 250]);
++        paint(252..316, 81..106, [255, 245, 0]);
++        paint(256..312, 86..101, [250, 10, 10]);
++        paint(0..18, 60..67, [255, 245, 0]);
++        // without the VS it could be anything
++        assert!(!in_race(&screen) && !in_race(&stage_screen()) && !in_race(&[]));
++        for y in 14..33 {
++            for x in 148..172 {
++                screen[(y * WIDTH + x) * 4..][..3].fill(0);
++            }
++        }
++        assert!(in_race(&screen) && !in_stage(&screen));
++        let mut hud = Hud::default();
++        hud.update(&screen, Vec::new);
++        assert!(hud.update(&screen, Vec::new) && hud.stage);
++        let (_, bar) = hud.pending.unwrap();
++        // the corner above START is gone, START itself is there
++        assert_eq!((bar.size, bar.pixels[0].a()), ([320, 62], 0));
++        assert!(bar.pixels[30 * 320 + 30].a() > 0);
 +    }
 +
 +    /// the top screen w/ PAUSE across its middle: rows of white letters in black, the rest the dimmed stage

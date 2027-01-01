@@ -2187,7 +2187,7 @@ index 0000000..28fed42
 +    Some(dir)
 +}
 diff --git a/crates/zakuro/src/pro_controller.rs b/crates/zakuro/src/pro_controller.rs
-index 76f13aa..10f8f67 100644
+index 76f13aa..3812d0f 100644
 --- a/crates/zakuro/src/pro_controller.rs
 +++ b/crates/zakuro/src/pro_controller.rs
 @@ -5,13 +5,24 @@
@@ -2238,7 +2238,7 @@ index 76f13aa..10f8f67 100644
      pub buttons: Vec<Button>,
      pub left: [f32; 2],
      pub right: [f32; 2],
-@@ -91,16 +109,77 @@ pub fn parse(report: &[u8], calibration: &mut Calibration) -> Option<Report> {
+@@ -91,16 +109,78 @@ pub fn parse(report: &[u8], calibration: &mut Calibration) -> Option<Report> {
      };
      let ((lx, ly), (rx, ry)) = (stick(6), stick(9));
      Some(Report {
@@ -2257,8 +2257,9 @@ index 76f13aa..10f8f67 100644
 +    let dualsense = DUALSENSES.contains(&product);
 +    // where the sticks start and the buttons are, by report: over USB 0x01, over Bluetooth 0x31 (DualSense) and 0x11
 +    // (DualShock 4) w/ a byte or two more in front, and the DualSense's short Bluetooth report 0x01 laid out like a DualShock 4's
++    // (Windows fills that short one up to the longest Bluetooth report, 78 bytes: only USB's is exactly 64 long)
 +    let (sticks, buttons) = match (report.first()?, dualsense, report.len()) {
-+        (0x01, true, 64..) => (1, 8),
++        (0x01, true, 64) => (1, 8),
 +        (0x31, true, 12..) => (2, 9),
 +        (0x01, _, 10..) => (1, 5),
 +        (0x11, false, 10..) => (3, 7),
@@ -2317,7 +2318,7 @@ index 76f13aa..10f8f67 100644
      latest: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, (Report, std::time::Instant)>>>,
  }
  
-@@ -111,9 +190,10 @@ impl Controllers {
+@@ -111,9 +191,10 @@ impl Controllers {
          controllers
      }
  
@@ -2330,7 +2331,7 @@ index 76f13aa..10f8f67 100644
          {
              let latest = self.latest.clone();
              if let Err(error) = std::thread::Builder::new().name("pro controllers".into()).spawn(move || reader::watch(&latest)) {
-@@ -124,7 +204,7 @@ impl Controllers {
+@@ -124,7 +205,7 @@ impl Controllers {
  
      /// the latest report of each controller sending full reports now
      pub fn reports(&self) -> Vec<Report> {
@@ -2339,7 +2340,7 @@ index 76f13aa..10f8f67 100644
          {
              // a controller whose reports stopped (gone, or back to the simple mode gilrs reads) is gilrs's again
              let fresh = std::time::Duration::from_millis(500);
-@@ -132,18 +212,44 @@ impl Controllers {
+@@ -132,18 +213,44 @@ impl Controllers {
                  return latest.values().filter(|(_, at)| at.elapsed() < fresh).map(|(report, _)| report.clone()).collect();
              }
          }
@@ -2386,7 +2387,7 @@ index 76f13aa..10f8f67 100644
  
      type Latest = Arc<Mutex<BTreeMap<String, (Report, Instant)>>>;
  
-@@ -160,7 +266,7 @@ mod reader {
+@@ -160,7 +267,7 @@ mod reader {
          loop {
              reading.retain(|_, alive| alive.load(Ordering::Relaxed));
              for info in api.device_list() {
@@ -2395,7 +2396,7 @@ index 76f13aa..10f8f67 100644
                      continue;
                  }
                  let path = info.path().to_string_lossy().into_owned();
-@@ -169,12 +275,16 @@ mod reader {
+@@ -169,12 +276,16 @@ mod reader {
                  }
                  match api.open_path(info.path()) {
                      Ok(device) => {
@@ -2415,7 +2416,7 @@ index 76f13aa..10f8f67 100644
                                  reading.insert(path, alive);
                              }
                              Err(error) => log::warn!("could not start reading a Pro Controller, {error}"),
-@@ -191,21 +301,23 @@ mod reader {
+@@ -191,21 +302,24 @@ mod reader {
      }
  
      /// reads a controller till it goes away
@@ -2423,7 +2424,9 @@ index 76f13aa..10f8f67 100644
 +    fn read(device: hidapi::HidDevice, product: u16, path: &str, latest: &Latest, alive: &AtomicBool) {
 +        let sony = is_sony_pad(Some(super::SONY), Some(product));
          let mut calibration = Calibration::default();
-         let mut buffer = [0u8; 64];
+-        let mut buffer = [0u8; 64];
++        // longer than any report, so its length tells which one it is (a DualShock 4's are up to 547 over Bluetooth)
++        let mut buffer = [0u8; 1024];
          loop {
              match device.read_timeout(&mut buffer, 500) {
                  Ok(0) => {}
@@ -2442,7 +2445,7 @@ index 76f13aa..10f8f67 100644
                      break;
                  }
              }
-@@ -239,7 +351,7 @@ mod tests {
+@@ -239,7 +353,7 @@ mod tests {
          let mut calibration = Calibration::default();
          for timer in 0..=255 {
              let parsed = parse(&report(timer, [0; 3], (2048, 2048), (2048, 2048)), &mut calibration).unwrap();
@@ -2451,7 +2454,7 @@ index 76f13aa..10f8f67 100644
          }
      }
  
-@@ -270,6 +382,41 @@ mod tests {
+@@ -270,6 +384,58 @@ mod tests {
          assert_eq!(parse(&[0x30, 0], &mut calibration), None);
      }
  
@@ -2488,6 +2491,23 @@ index 76f13aa..10f8f67 100644
 +        assert_eq!(parse_sony(&[0x05, 0, 0], 0x0CE6), None);
 +        assert!(!is_sony_pad(Some(SONY), Some(0x1234)));
 +        assert!(is_sony_pad(Some(SONY), Some(0x0CE6)));
++    }
++
++    /// a DualSense's short Bluetooth report comes filled up to 78 bytes on Windows: its triggers at rest aren't the d pad
++    /// held up, and a pulled one is that trigger only
++    #[test]
++    fn a_short_report_filled_up_is_no_usb_report() {
++        let mut report = vec![0u8; 78];
++        report[..10].copy_from_slice(&[0x01, 128, 128, 128, 128, 0x08, 0, 0, 0, 0]);
++        assert_eq!(parse_sony(&report, 0x0CE6).unwrap().buttons, []);
++        (report[6], report[8]) = (0x04, 255);
++        assert_eq!(parse_sony(&report, 0x0CE6).unwrap().buttons, [Button::LeftTrigger2]);
++        (report[6], report[8], report[9]) = (0x08, 0, 255);
++        assert_eq!(parse_sony(&report, 0x0CE6).unwrap().buttons, [Button::RightTrigger2]);
++        // over USB, exactly 64 long, the buttons are after the triggers
++        let mut usb = vec![0u8; 64];
++        usb[..11].copy_from_slice(&[0x01, 128, 128, 128, 128, 0, 0, 0, 0x28, 0, 0]);
++        assert_eq!(parse_sony(&usb, 0x0CE6).unwrap().buttons, [Button::South]);
 +    }
 +
      #[test]

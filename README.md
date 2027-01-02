@@ -79,6 +79,7 @@ goes into `portable` too.
 ## Controls
 
 A controller works like the 3DS's buttons, so the game's own button prompts are right.
+Select + Start together (View + Menu on an Xbox controller) open Zakuro's menu; the D-pad moves there, A picks, B goes back.
 On the keyboard:
 
 | Key | Does |

@@ -8526,55 +8526,266 @@ index 8547446..3a23db8 100644
 +    pulled
 +}
 diff --git a/crates/zakuro/src/gui.rs b/crates/zakuro/src/gui.rs
-index c35a919..dd724e6 100644
+index c35a919..633f8df 100644
 --- a/crates/zakuro/src/gui.rs
 +++ b/crates/zakuro/src/gui.rs
-@@ -10,6 +10,8 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
+@@ -9,6 +9,18 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
+ 
  pub struct Gui {
      pub ctx: egui::Context,
++    /// keys a controller stands in for, given to egui w/ its next frame
++    keys: Vec<(egui::Key, egui::Modifiers)>,
++    /// the list that's open: what opened it, and what was picked in it last
++    list: Option<(Option<egui::Id>, Option<egui::Id>)>,
++    /// where a controller moves to next, past a number w/o changing it
++    moving: Option<egui::FocusDirection>,
++    /// the number that's picked, and is it being changed: a controller's A starts and ends that
++    number: Option<(egui::Id, egui::WidgetType)>,
++    changing: bool,
++    /// what was picked after the last frame, and what the next one picks again so egui says what kind of thing it is
++    picked: Option<egui::Id>,
++    again: Option<egui::Id>,
      state: egui_winit::State,
-+    /// the next frame picks the first thing there
-+    pick: bool,
  }
  
- impl Gui {
-@@ -24,7 +26,7 @@ impl Gui {
+@@ -16,6 +28,15 @@ impl Gui {
+     pub fn new(window: &Window) -> Gui {
+         let ctx = egui::Context::default();
+         ctx.set_fonts(fonts(system_fonts()));
++        if cfg!(target_os = "android") {
++            // what a finger hits
++            ctx.all_styles_mut(|style| {
++                style.spacing.button_padding = egui::vec2(12.0, 8.0);
++                style.spacing.interact_size.y = 34.0;
++                style.spacing.item_spacing = egui::vec2(10.0, 8.0);
++                style.spacing.icon_width = 24.0;
++            });
++        }
+         let state = egui_winit::State::new(
+             ctx.clone(),
+             ViewportId::ROOT,
+@@ -24,7 +45,7 @@ impl Gui {
              None,
              Some(8192),
          );
 -        Gui { ctx, state }
-+        Gui { ctx, state, pick: false }
++        Gui { ctx, keys: Vec::new(), list: None, moving: None, number: None, changing: false, picked: None, again: None, state }
      }
  
      /// hands egui an event, true when it wants it for itself
-@@ -32,6 +34,11 @@ impl Gui {
-         self.state.on_window_event(window, event).consumed
+@@ -41,10 +62,157 @@ impl Gui {
+         self.ctx.egui_wants_pointer_input()
      }
  
 +    /// picks the first thing there when nothing is
 +    pub fn pick_first(&mut self) {
-+        self.pick = self.ctx.memory(|memory| memory.focused().is_none());
++        if self.keys.is_empty() && self.focused().is_none() {
++            self.push(egui::Key::Tab);
++        }
 +    }
 +
-     /// is egui using the keyboard or the pointer, then the game shouldn't see them
-     pub fn wants_keyboard(&self) -> bool {
-         self.ctx.egui_wants_keyboard_input()
-@@ -43,7 +50,12 @@ impl Gui {
- 
-     /// runs the interface for a frame and returns what to draw
-     pub fn frame(&mut self, window: &Window, ui: impl FnMut(&mut egui::Ui)) -> Overlay {
--        let input = self.state.take_egui_input(window);
-+        let mut input = self.state.take_egui_input(window);
-+        if std::mem::take(&mut self.pick) {
-+            for pressed in [true, false] {
-+                input.events.push(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
++    fn push(&mut self, key: egui::Key) {
++        self.keys.push((key, egui::Modifiers::NONE));
++    }
++
++    /// presses a key for a controller. w/ nothing picked yet the first press picks the first thing there
++    pub fn press(&mut self, key: egui::Key) {
++        let picked = self.focused().is_some();
++        // in an open list, arrows would go to what's behind it, but what's in it always comes next
++        if self.list.is_some() {
++            match key {
++                egui::Key::ArrowDown | egui::Key::ArrowRight => self.push(egui::Key::Tab),
++                egui::Key::ArrowUp | egui::Key::ArrowLeft => self.keys.push((egui::Key::Tab, egui::Modifiers::SHIFT)),
++                _ => self.push(key),
++            }
++            return;
++        }
++        let arrow = matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight);
++        if let Some((_, kind)) = self.picked_number() {
++            if let Some(press) = number_press(self.changing, kind == egui::WidgetType::Slider, key) {
++                match press {
++                    NumberPress::Move(direction) => self.moving = Some(direction),
++                    NumberPress::Key(key) => self.push(key),
++                    NumberPress::Changing(on) => self.changing = on,
++                    NumberPress::Nothing => {}
++                }
++                return;
 +            }
 +        }
-         let mut output = self.ctx.run_ui(input, ui);
++        match (picked, arrow) {
++            (false, true) => self.push(egui::Key::Tab),
++            (false, false) => {}
++            _ => self.push(key),
++        }
++    }
++
++    /// what's picked now, also while it's about to be picked again
++    fn focused(&self) -> Option<egui::Id> {
++        self.again.or_else(|| self.ctx.memory(|memory| memory.focused()))
++    }
++
++    /// the number setting that's picked now
++    fn picked_number(&self) -> Option<(egui::Id, egui::WidgetType)> {
++        self.number.filter(|(id, _)| self.focused() == Some(*id))
++    }
++
++    /// is a controller changing a number now
++    pub fn changing(&self) -> bool {
++        self.changing && self.picked_number().is_some()
++    }
++
++    /// a controller's B while it changes a number or a list's open: done w/ it, true when there was one
++    pub fn done_changing(&mut self) -> bool {
++        if self.list.is_some() {
++            egui::Popup::close_all(&self.ctx);
++            return true;
++        }
++        let was = self.changing();
++        self.changing = false;
++        was
++    }
++
++    /// what's picked stays in a list while it's open, and goes back to what opened it after
++    fn keep_in_list(&mut self, focused: Option<egui::Id>) {
++        let back = match (self.list, egui::Popup::is_any_open(&self.ctx)) {
++            (None, true) => {
++                self.list = Some((focused, None));
++                // opened by a controller, its first press should already show
++                if focused.is_some() {
++                    self.push(egui::Key::Tab);
++                }
++                return;
++            }
++            (Some((opener, last)), true) => {
++                let layer = |id: egui::Id| self.ctx.read_response(id).map(|response| response.layer_id);
++                if focused == opener {
++                    last
++                } else if focused.and_then(layer) != opener.and_then(layer) {
++                    self.list = Some((opener, focused));
++                    return;
++                } else {
++                    last.or(opener)
++                }
++            }
++            (Some((opener, _)), false) => {
++                self.list = None;
++                opener
++            }
++            (None, false) => return,
++        };
++        if let Some(back) = back {
++            if let Some(id) = focused {
++                self.ctx.memory_mut(|memory| memory.surrender_focus(id));
++            }
++            self.again = Some(back);
++            self.picked = Some(back);
++        }
++    }
++
+     /// runs the interface for a frame and returns what to draw
+-    pub fn frame(&mut self, window: &Window, ui: impl FnMut(&mut egui::Ui)) -> Overlay {
+-        let input = self.state.take_egui_input(window);
+-        let mut output = self.ctx.run_ui(input, ui);
++    pub fn frame(&mut self, window: &Window, mut ui: impl FnMut(&mut egui::Ui)) -> Overlay {
++        let mut input = self.state.take_egui_input(window);
++        // one a frame, egui moves once each
++        let mut chosen = false;
++        if !self.keys.is_empty() {
++            let (key, modifiers) = self.keys.remove(0);
++            chosen = key == egui::Key::Enter;
++            for pressed in [true, false] {
++                input.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
++            }
++        }
++        let moving = self.moving.take();
++        let again = self.again.take();
++        let mut output = self.ctx.run_ui(input, |root| {
++            if let Some(id) = again {
++                root.ctx().memory_mut(|memory| memory.request_focus(id));
++            }
++            // egui forgets it at the start of a frame, so it's told inside one
++            if let Some(direction) = moving {
++                root.ctx().memory_mut(|memory| memory.move_focus(direction));
++            }
++            ui(root);
++        });
++        // what got picked, w/ its kind, only comes w/ the event
++        let focused = self.ctx.memory(|memory| memory.focused());
++        let mut told = again.is_some() && again == focused;
++        for event in &output.platform_output.events {
++            if let (egui::output::OutputEvent::FocusGained(info), Some(id)) = (event, focused) {
++                self.number = matches!(info.typ, egui::WidgetType::Slider | egui::WidgetType::DragValue).then_some((id, info.typ));
++                self.changing = false;
++                told = true;
++            }
++        }
++        // egui has no event for what an arrow moved to, only for what's picked within a frame: it's let go between two
++        // frames and picked again in the next, which can't be seen
++        if let (Some(id), false, true) = (focused, told, focused != self.picked) {
++            self.ctx.memory_mut(|memory| memory.surrender_focus(id));
++            self.again = Some(id);
++        }
++        self.picked = focused;
++        // egui only closes a list after a click
++        if chosen && self.list.is_some_and(|(_, last)| last.is_some()) {
++            egui::Popup::close_all(&self.ctx);
++        }
++        self.keep_in_list(focused);
          self.state.handle_platform_output(window, output.platform_output);
          let pixels_per_point = output.pixels_per_point;
+         let size = window.inner_size();
+@@ -208,3 +376,49 @@ mod tests {
+         assert_eq!(first_drawing('A', [latin.clone()]), Some(latin));
+     }
+ }
++
++/// what a controller's press does on a number
++#[derive(Debug, PartialEq)]
++enum NumberPress {
++    Move(egui::FocusDirection),
++    Key(egui::Key),
++    Changing(bool),
++    Nothing,
++}
++
++/// w/ a number picked: arrows go on to the next setting till A starts changing it, then left and right change it and
++/// A is done w/ it. None when it's nothing special
++fn number_press(changing: bool, slider: bool, key: egui::Key) -> Option<NumberPress> {
++    use egui::{FocusDirection, Key};
++    Some(match (changing, key) {
++        (false, Key::ArrowUp) => NumberPress::Move(FocusDirection::Up),
++        (false, Key::ArrowDown) => NumberPress::Move(FocusDirection::Down),
++        (false, Key::ArrowLeft) => NumberPress::Move(FocusDirection::Left),
++        (false, Key::ArrowRight) => NumberPress::Move(FocusDirection::Right),
++        (on, Key::Enter) => NumberPress::Changing(!on),
++        // the number beside a slider goes up and down, not left and right
++        (true, Key::ArrowLeft) => NumberPress::Key(if slider { Key::ArrowLeft } else { Key::ArrowDown }),
++        (true, Key::ArrowRight) => NumberPress::Key(if slider { Key::ArrowRight } else { Key::ArrowUp }),
++        (true, Key::ArrowUp | Key::ArrowDown) => NumberPress::Nothing,
++        _ => return None,
++    })
++}
++
++#[cfg(test)]
++mod number_tests {
++    use super::*;
++    use egui::{FocusDirection, Key};
++
++    #[test]
++    fn a_number_only_changes_after_a() {
++        for slider in [true, false] {
++            assert_eq!(number_press(false, slider, Key::ArrowDown), Some(NumberPress::Move(FocusDirection::Down)));
++            assert_eq!(number_press(false, slider, Key::ArrowRight), Some(NumberPress::Move(FocusDirection::Right)));
++            assert_eq!(number_press(false, slider, Key::Enter), Some(NumberPress::Changing(true)));
++            assert_eq!(number_press(true, slider, Key::ArrowDown), Some(NumberPress::Nothing));
++            assert_eq!(number_press(true, slider, Key::Enter), Some(NumberPress::Changing(false)));
++        }
++        assert_eq!(number_press(true, true, Key::ArrowRight), Some(NumberPress::Key(Key::ArrowRight)));
++        assert_eq!(number_press(true, false, Key::ArrowRight), Some(NumberPress::Key(Key::ArrowUp)));
++    }
++}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..f36fbf7 100644
+index 301e984..91e0cad 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -15,13 +15,16 @@ mod pro_controller;
@@ -8648,16 +8859,18 @@ index 301e984..f36fbf7 100644
          tilting_from: None,
          cursor: (0.0, 0.0),
          last_title_update: Instant::now(),
-@@ -130,6 +171,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -130,6 +171,10 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          spent: Spent::default(),
          paused: false,
          fast_forward_key: false,
++        pad_held: None,
++        menu_held: zakuro_core::services::hid::PadState::empty(),
 +        sonic: sonic::Extras::default(),
 +        sonic_hud: sonic::Hud::default(),
          fast_forwarding: false,
          focused: true,
          next_shown: Instant::now(),
-@@ -202,6 +245,33 @@ fn show_folder(folder: &Path) {
+@@ -202,6 +247,33 @@ fn show_folder(folder: &Path) {
  }
  
  /// the system's place for a program's data
@@ -8691,7 +8904,7 @@ index 301e984..f36fbf7 100644
  fn default_data_dir() -> Option<PathBuf> {
      let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
      let dir = if cfg!(windows) {
-@@ -360,6 +430,14 @@ struct Running {
+@@ -360,6 +432,14 @@ struct Running {
      frames: u32,
      counting_since: Instant,
      fps: f32,
@@ -8706,7 +8919,7 @@ index 301e984..f36fbf7 100644
  }
  
  impl Running {
-@@ -374,6 +452,7 @@ impl Running {
+@@ -374,6 +454,7 @@ impl Running {
              frames: 0,
              counting_since: Instant::now(),
              fps: 0.0,
@@ -8714,7 +8927,7 @@ index 301e984..f36fbf7 100644
          }
      }
  
-@@ -425,6 +504,8 @@ struct App {
+@@ -425,6 +506,8 @@ struct App {
      top_shape: settings::TopShape,
      /// the left button is down, and where the pointer is, in window pixels
      mouse_down: bool,
@@ -8723,10 +8936,14 @@ index 301e984..f36fbf7 100644
      /// where the pointer was when the right button went down, it tilts the console while held
      tilting_from: Option<(f32, f32)>,
      cursor: (f32, f32),
-@@ -443,6 +524,10 @@ struct App {
+@@ -443,6 +526,14 @@ struct App {
      paused: bool,
      /// Tab is held down, for fast forward
      fast_forward_key: bool,
++    /// the way a controller's held in the menus, and when it moves on again
++    pad_held: Option<(gilrs::Button, Instant)>,
++    /// what was held in the menus, the game doesn't see it till it's let go
++    menu_held: zakuro_core::services::hid::PadState,
 +    /// Sonic Generations' extras: intro skip, instant restart, speedrun timer
 +    sonic: sonic::Extras,
 +    /// Sonic Generations' one-screen remaster layout, the stage's info off the bottom screen
@@ -8734,7 +8951,7 @@ index 301e984..f36fbf7 100644
      /// whether the window is in front, for --focus-pad
      focused: bool,
      /// the game runs as fast as it can, its sound left out
-@@ -527,6 +612,9 @@ impl ApplicationHandler for App {
+@@ -527,6 +618,9 @@ impl ApplicationHandler for App {
          }
  
          let size = self.window_size();
@@ -8744,7 +8961,7 @@ index 301e984..f36fbf7 100644
          let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
          if let Some((x, y)) = self.options.at {
              attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
-@@ -547,7 +635,7 @@ impl ApplicationHandler for App {
+@@ -547,7 +641,7 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -8753,7 +8970,7 @@ index 301e984..f36fbf7 100644
                  backend.set_orientation(self.orientation.screen_orientation());
                  backend.set_top_width(self.active.top_shape.width());
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -578,6 +666,13 @@ impl ApplicationHandler for App {
+@@ -578,6 +672,13 @@ impl ApplicationHandler for App {
              && !self.menus.over_game();
          // a Tab held down keeps repeating over a message too
          let withheld = tab && (in_game || (repeat && self.game.is_some()));
@@ -8767,7 +8984,7 @@ index 301e984..f36fbf7 100644
          let consumed = match (&mut self.gui, &self.window) {
              (Some(gui), Some(window)) if !withheld => gui.event(window, &event),
              _ => false,
-@@ -614,6 +709,29 @@ impl ApplicationHandler for App {
+@@ -614,6 +715,29 @@ impl ApplicationHandler for App {
                  self.touch();
                  self.tilt();
              }
@@ -8797,7 +9014,7 @@ index 301e984..f36fbf7 100644
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -740,7 +858,21 @@ impl App {
+@@ -740,7 +864,21 @@ impl App {
              }
              None => None,
          };
@@ -8819,7 +9036,7 @@ index 301e984..f36fbf7 100644
          let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
-@@ -794,6 +926,16 @@ impl App {
+@@ -794,6 +932,16 @@ impl App {
          self.keyboard.release();
          self.paused = false;
          self.next_frame = Instant::now();
@@ -8836,7 +9053,7 @@ index 301e984..f36fbf7 100644
          Ok(())
      }
  
-@@ -847,10 +989,30 @@ impl App {
+@@ -847,10 +995,30 @@ impl App {
              // fast forward while it's held
              self.fast_forward_key = pressed && self.game.is_some();
          }
@@ -8868,7 +9085,7 @@ index 301e984..f36fbf7 100644
                      self.keyboard.release();
                      return;
                  }
-@@ -858,7 +1020,8 @@ impl App {
+@@ -858,7 +1026,8 @@ impl App {
                      self.paused = !self.paused;
                      log::info!("{}", if self.paused { "paused" } else { "resumed" });
                  }
@@ -8878,7 +9095,105 @@ index 301e984..f36fbf7 100644
                  KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
-@@ -904,10 +1067,18 @@ impl App {
+@@ -880,9 +1049,46 @@ impl App {
+         }
+     }
+ 
+-    /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
++    /// does a controller steer the menus now: over the game, in the library, and when there's something to read.
++    /// never from behind another window, it may be that one's being played
++    fn pad_steers(&self) -> bool {
++        self.focused && (self.game.is_none() || self.menus.over_game() || self.menus.message.is_some())
++    }
++
++    /// takes in the controllers' buttons, a binding waiting for one takes it, and Home, or Select and Start together,
++    /// open and close the menu over the game
+     fn poll_gamepads(&mut self) {
+-        for button in self.gamepads.poll() {
++        use gilrs::Button;
++        let pressed = self.gamepads.poll();
++        let down = |button: Button| pressed.contains(&button) || self.gamepads.holding(button);
++        let together = (pressed.contains(&Button::Select) || pressed.contains(&Button::Start)) && down(Button::Select) && down(Button::Start);
++        if together && self.settings.pad_menu && self.game.is_some() && self.menus.rebinding_pad.is_none() {
++            if self.menus.over_game() {
++                self.menus.back();
++            } else {
++                self.menus.menu_open = true;
++            }
++            self.keyboard.release();
++            self.menu_held = zakuro_core::services::hid::PadState::all();
++            return;
++        }
++        // held, a direction goes on after a moment, and the left stick's one too
++        if self.pad_steers() && self.menus.rebinding_pad.is_none() {
++            if let Some(button) = self.pad_direction(Instant::now()) {
++                self.menu_button(button);
++            }
++        } else {
++            self.pad_held = None;
++        }
++        for button in pressed {
++            if self.pad_steers() && self.menus.rebinding_pad.is_none() && button != Button::Mode {
++                // a direction came above, unless it was let go again already
++                let direction = matches!(button, Button::DPadUp | Button::DPadDown | Button::DPadLeft | Button::DPadRight);
++                if !direction || self.pad_held.map(|(held, _)| held) != Some(button) {
++                    self.menu_button(button);
++                }
++                continue;
++            }
+             if let Some(index) = self.menus.rebinding_pad.take() {
+                 if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
+                     *bound = button;
+@@ -891,7 +1097,48 @@ impl App {
+             } else if button == gilrs::Button::Mode && self.game.is_some() {
+                 self.menus.menu_open = !self.menus.menu_open;
+                 self.keyboard.release();
++                self.menu_held = zakuro_core::services::hid::PadState::all();
++            }
++        }
++    }
++
++    /// the way the d-pad or the left stick's pushed, when that's a press: at first, then up and down again and again
++    fn pad_direction(&mut self, now: Instant) -> Option<gilrs::Button> {
++        use gilrs::Button;
++        let dpad = [Button::DPadUp, Button::DPadDown, Button::DPadLeft, Button::DPadRight].into_iter().find(|&button| self.gamepads.holding(button));
++        let held = dpad.or_else(|| {
++            let stick = self.gamepads.apply(Default::default());
++            let (x, y) = (stick.circle_x, stick.circle_y);
++            if y.abs() > 0.6 && y.abs() >= x.abs() {
++                Some(if y > 0.0 { Button::DPadUp } else { Button::DPadDown })
++            } else if x.abs() > 0.6 {
++                Some(if x > 0.0 { Button::DPadRight } else { Button::DPadLeft })
++            } else {
++                None
+             }
++        });
++        pad_repeat(&mut self.pad_held, held, now)
++    }
++
++    /// a controller's button in the menus: the d-pad moves to the next button there, A presses it, B goes back.
++    /// what was held stays out of the game till it's let go
++    fn menu_button(&mut self, button: gilrs::Button) {
++        use gilrs::Button;
++        self.menu_held = zakuro_core::services::hid::PadState::all();
++        if matches!(button, Button::South | Button::East) && self.menus.message.take().is_some() {
++            return;
++        }
++        let Some(gui) = &mut self.gui else { return };
++        match button {
++            Button::DPadUp => gui.press(egui::Key::ArrowUp),
++            Button::DPadDown => gui.press(egui::Key::ArrowDown),
++            Button::DPadLeft => gui.press(egui::Key::ArrowLeft),
++            Button::DPadRight => gui.press(egui::Key::ArrowRight),
++            Button::South => gui.press(egui::Key::Enter),
++            // B is done w/ the number being changed first
++            Button::East if gui.done_changing() => {}
++            Button::East => self.menus.back(),
++            _ => {}
+         }
+     }
+ 
+@@ -904,10 +1151,18 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -8900,7 +9215,7 @@ index 301e984..f36fbf7 100644
              return;
          };
          let x = self.cursor.0 - bottom.x;
-@@ -1036,8 +1207,24 @@ impl App {
+@@ -1036,8 +1291,24 @@ impl App {
          }
      }
  
@@ -8925,7 +9240,7 @@ index 301e984..f36fbf7 100644
          if let Some(backend) = &mut self.backend {
              backend.set_top_width(self.active.top_shape.width());
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -1049,8 +1236,12 @@ impl App {
+@@ -1049,8 +1320,12 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -8939,7 +9254,7 @@ index 301e984..f36fbf7 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1066,7 +1257,12 @@ impl App {
+@@ -1066,7 +1341,12 @@ impl App {
  
      /// the window size that fits the screens at the chosen scale
      fn window_size(&self) -> winit::dpi::Size {
@@ -8953,7 +9268,7 @@ index 301e984..f36fbf7 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
-@@ -1136,6 +1332,10 @@ impl App {
+@@ -1136,6 +1416,10 @@ impl App {
          if let Some(game) = self.library.games.iter().find(|game| game.path == wanted.path) {
              let update = game.update.as_ref().map(|update| update.path.as_path());
              self.jobs.push(Job::start(&game.path, update, game.program_id, &game.name, self.data_dir.as_deref(), toolchain));
@@ -8964,7 +9279,7 @@ index 301e984..f36fbf7 100644
          }
      }
  
-@@ -1357,7 +1557,9 @@ impl App {
+@@ -1357,7 +1641,9 @@ impl App {
          let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
          let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
@@ -8975,7 +9290,7 @@ index 301e984..f36fbf7 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1384,6 +1586,7 @@ impl App {
+@@ -1384,6 +1670,7 @@ impl App {
          }
  
          self.next_frame += FRAME_TIME;
@@ -8983,17 +9298,25 @@ index 301e984..f36fbf7 100644
          if fast {
              self.next_frame = match self.options.fast_forward {
                  // n frames in one frame's time, never more than a frame behind
-@@ -1450,12 +1653,29 @@ impl App {
+@@ -1448,7 +1735,16 @@ impl App {
+             Some(replay) => replay.input(game.frame),
+             // with --focus-pad, a window in front of the game keeps the controller
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
-             None => self.gamepads.apply(self.keyboard.state()),
-         };
+-            None => self.gamepads.apply(self.keyboard.state()),
++            None => {
++                let mut state = self.gamepads.apply(self.keyboard.state());
++                self.menu_held &= state.buttons;
++                state.buttons.remove(self.menu_held);
++                state
++            }
++        };
 +        let input = match game.system.title.as_ref().map(|title| title.program_id()) {
 +            id if sonic::is_sonic(id) => self.sonic.input(game.frame, input),
 +            _ => input,
-+        };
+         };
          game.frame += 1;
          if let Some(recorder) = &mut game.recorder {
-             recorder.record(input);
+@@ -1456,6 +1752,19 @@ impl App {
          }
          game.system.set_input(input);
          let outcome = game.system.run_frame();
@@ -9013,7 +9336,7 @@ index 301e984..f36fbf7 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1467,6 +1687,7 @@ impl App {
+@@ -1467,6 +1776,7 @@ impl App {
          }
          game.count_frame();
          let sound = game.system.take_audio();
@@ -9021,7 +9344,7 @@ index 301e984..f36fbf7 100644
          // fast forward plays no sound, there's too much of it too soon
          if let (Some(audio), false) = (&self.audio, self.fast_forwarding) {
              audio.push(&sound);
-@@ -1700,12 +1921,25 @@ impl App {
+@@ -1700,12 +2010,25 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
@@ -9048,7 +9371,7 @@ index 301e984..f36fbf7 100644
                      actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref()));
                      if let Some(text) = &corner {
                          menus::corner(ui.ctx(), text);
-@@ -1848,3 +2082,29 @@ mod tests {
+@@ -1848,3 +2171,70 @@ mod tests {
          assert!(!skips_showing(false, true, true, 0), "paused");
      }
  }
@@ -9078,6 +9401,47 @@ index 301e984..f36fbf7 100644
 +        let _ = files.0.write_all(&bytes).and_then(|()| files.1.write_all(line.as_bytes()));
 +    }
 +}
++
++/// a direction held in the menus: a press at first, then again and again after a moment, so a long list is quick to go
++/// thru. left and right change a value, so only one at a time
++fn pad_repeat(before: &mut Option<(gilrs::Button, Instant)>, held: Option<gilrs::Button>, now: Instant) -> Option<gilrs::Button> {
++    let Some(button) = held else {
++        *before = None;
++        return None;
++    };
++    match before {
++        Some((last, next)) if *last == button => {
++            let again = now >= *next && matches!(button, gilrs::Button::DPadUp | gilrs::Button::DPadDown);
++            if again {
++                *next = now + Duration::from_millis(75);
++            }
++            again.then_some(button)
++        }
++        _ => {
++            *before = Some((button, now + Duration::from_millis(380)));
++            Some(button)
++        }
++    }
++}
++
++#[cfg(test)]
++mod pad_tests {
++    use super::*;
++    use gilrs::Button;
++
++    #[test]
++    fn a_held_direction_repeats_but_only_up_and_down() {
++        let (start, ms) = (Instant::now(), Duration::from_millis);
++        for (button, more) in [(Button::DPadDown, true), (Button::DPadRight, false)] {
++            let mut held = None;
++            assert_eq!(pad_repeat(&mut held, Some(button), start), Some(button));
++            assert_eq!(pad_repeat(&mut held, Some(button), start + ms(200)), None);
++            assert_eq!(pad_repeat(&mut held, Some(button), start + ms(400)), more.then_some(button));
++            assert_eq!(pad_repeat(&mut held, None, start + ms(410)), None);
++            assert_eq!(pad_repeat(&mut held, Some(button), start + ms(420)), Some(button));
++        }
++    }
++}
 diff --git a/crates/zakuro/src/main.rs b/crates/zakuro/src/main.rs
 index 8a5163d..8bd1675 100644
 --- a/crates/zakuro/src/main.rs
@@ -9091,7 +9455,7 @@ index 8a5163d..8bd1675 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..f66282b 100644
+index d3478f8..91d775e 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -69,6 +69,8 @@ pub enum Action {
@@ -9183,7 +9547,20 @@ index d3478f8..f66282b 100644
                  stereo_3d(ui, &mut settings.stereo);
                  let stereo = settings.stereo != Stereo3d::Off;
                  ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
-@@ -1086,7 +1129,7 @@ fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
+@@ -838,9 +881,11 @@ impl Menus {
+                         }
+                     }
+                 });
+-                ui.label(RichText::new("The circle pad is the left stick, and Home opens the menu over the game.").weak());
++                ui.label(RichText::new("The circle pad is the left stick, and Home opens the menu over the game, where the PC passes it on. In the menus: the d-pad or the left stick moves, A (the lower button) picks, B goes back.").weak());
++                ui.checkbox(&mut settings.pad_menu, "Select + Start together open the menu too (View + Menu on an Xbox controller)");
+                 if ui.button("Default controller").clicked() {
+                     settings.pad = PadButtons::default();
++                    settings.pad_menu = true;
+                     self.rebinding_pad = None;
+                 }
+             });
+@@ -1086,7 +1131,7 @@ fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
              }
          })
          .response
@@ -9760,7 +10137,7 @@ index 6d8b6b7..ffc9b62 100644
      fn the_build_moves_the_stage_along() {
          let generated = Event::Generated { files: 279, bytes: 1, overrides: 0 };
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..5db3cb0 100644
+index 5f8d429..8846dcc 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -26,10 +26,13 @@ pub enum Screens {
@@ -9812,7 +10189,7 @@ index 5f8d429..5db3cb0 100644
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
  #[serde(rename_all = "snake_case")]
  pub enum TopShape {
-@@ -560,12 +567,23 @@ pub struct Settings {
+@@ -560,18 +567,31 @@ pub struct Settings {
      pub stereo: Stereo3d,
      /// how deep games draw the 3D, the console's slider, 0 to 100
      pub depth_3d: u32,
@@ -9836,7 +10213,15 @@ index 5f8d429..5db3cb0 100644
      /// a picture behind the library
      pub background: Option<PathBuf>,
      /// how much of it shows, 0 to 1
-@@ -609,13 +627,18 @@ impl Default for Settings {
+     pub background_opacity: f32,
+     pub keys: Keys,
+     pub pad: PadButtons,
++    /// Select and Start together open the menu over the game
++    pub pad_menu: bool,
+     /// the enhancements turned on, by name, for each game by its title id
+     pub enhancements: std::collections::BTreeMap<String, Vec<String>>,
+     /// what each game has of its own, by its title id
+@@ -609,17 +629,23 @@ impl Default for Settings {
              orientation: Orientation::North,
              filter: Filter::Smooth,
              integer_scale: false,
@@ -9855,7 +10240,12 @@ index 5f8d429..5db3cb0 100644
              background: None,
              background_opacity: 0.35,
              keys: Keys::default(),
-@@ -749,6 +772,16 @@ fn path() -> Option<PathBuf> {
+             pad: PadButtons::default(),
++            pad_menu: true,
+             enhancements: std::collections::BTreeMap::new(),
+             per_game: std::collections::BTreeMap::new(),
+             camera: CameraSource::Webcam,
+@@ -749,6 +775,16 @@ fn path() -> Option<PathBuf> {
  mod tests {
      use super::*;
  
@@ -9872,7 +10262,7 @@ index 5f8d429..5db3cb0 100644
      #[test]
      fn settings_come_back_as_they_were_saved() {
          let mut settings =
-@@ -830,3 +863,6 @@ mod tests {
+@@ -830,3 +866,6 @@ mod tests {
          assert_eq!(layout, Screens::Stacked);
      }
  }

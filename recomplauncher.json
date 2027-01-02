@@ -13,13 +13,13 @@
   "prepare": {
     "program": ["zakuro.exe"],
     "args": ["--recompile", "{input:game}"],
-    "label": "Recompiling the game's code for your PC (about 15 minutes, once)",
+    "label": "Recompiling the game's code for your PC (about 15 minutes, hours on a small PC, once)",
     "done": ["{data}/3dsrecomp/recompiled.done"],
     "options": [
       {
         "id": "zig",
         "label": "Download the Zig compiler if this PC has none",
-        "note": "About 50 MB, only when no C compiler (gcc or clang) is found. Zig is free and open source.",
+        "note": "About 100 MB, only when no C compiler (gcc or clang) is found. Zig is free and open source.",
         "os": ["windows"],
         "args": ["--download-compiler"]
       }

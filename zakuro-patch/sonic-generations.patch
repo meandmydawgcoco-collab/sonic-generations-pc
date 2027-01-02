@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index b883996..692455f 100644
+index b883996..fd4274d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1530,9 +1530,8 @@ dependencies = [
@@ -32,7 +32,7 @@ index b883996..692455f 100644
  name = "recomp-abi"
  version = "0.1.0"
 -source = "git+https://github.com/fearkov/3dsrecomp#730fbac3b104a904d1a3d2faab8b3c903fad7a09"
-+source = "git+https://github.com/meandmydawgcoco-collab/3dsrecomp?rev=62147d677290208a8bf93344d797c6a7d938247e#62147d677290208a8bf93344d797c6a7d938247e"
++source = "git+https://github.com/meandmydawgcoco-collab/3dsrecomp?rev=31bbba0ceec3aa5b769e429606b369ebf26f8a69#31bbba0ceec3aa5b769e429606b369ebf26f8a69"
  dependencies = [
   "libloading",
  ]
@@ -41,7 +41,7 @@ index b883996..692455f 100644
  name = "recomp3ds"
  version = "0.1.0"
 -source = "git+https://github.com/fearkov/3dsrecomp#730fbac3b104a904d1a3d2faab8b3c903fad7a09"
-+source = "git+https://github.com/meandmydawgcoco-collab/3dsrecomp?rev=62147d677290208a8bf93344d797c6a7d938247e#62147d677290208a8bf93344d797c6a7d938247e"
++source = "git+https://github.com/meandmydawgcoco-collab/3dsrecomp?rev=31bbba0ceec3aa5b769e429606b369ebf26f8a69#31bbba0ceec3aa5b769e429606b369ebf26f8a69"
  dependencies = [
   "libc",
   "recomp-abi",
@@ -100,7 +100,7 @@ index b883996..692455f 100644
  name = "windows"
  version = "0.54.0"
 diff --git a/Cargo.toml b/Cargo.toml
-index e4aba14..792e147 100644
+index e4aba14..223db5c 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -6,6 +6,7 @@ members = [
@@ -118,8 +118,8 @@ index e4aba14..792e147 100644
 +
 +# 3dsrecomp starts the C compiler w/ no console window on Windows (no window per compiler run on a first build)
 +[patch."https://github.com/fearkov/3dsrecomp"]
-+recomp3ds = { git = "https://github.com/meandmydawgcoco-collab/3dsrecomp", rev = "62147d677290208a8bf93344d797c6a7d938247e" }
-+recomp-abi = { git = "https://github.com/meandmydawgcoco-collab/3dsrecomp", rev = "62147d677290208a8bf93344d797c6a7d938247e" }
++recomp3ds = { git = "https://github.com/meandmydawgcoco-collab/3dsrecomp", rev = "31bbba0ceec3aa5b769e429606b369ebf26f8a69" }
++recomp-abi = { git = "https://github.com/meandmydawgcoco-collab/3dsrecomp", rev = "31bbba0ceec3aa5b769e429606b369ebf26f8a69" }
 +
 +# gilrs-core 0.6.8 (Apache-2.0 or MIT, https://gitlab.com/gilrs-project/gilrs) with one fix: a button let go within one tick isn't lost
 +[patch.crates-io]
@@ -8785,7 +8785,7 @@ index c35a919..633f8df 100644
 +    }
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..91e0cad 100644
+index 301e984..4919573 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -15,13 +15,16 @@ mod pro_controller;
@@ -9268,6 +9268,15 @@ index 301e984..91e0cad 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
+@@ -1085,7 +1365,7 @@ impl App {
+     /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
+     fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
+         let tools = zig::tools_dir(self.data_dir.as_deref());
+-        let error = match recomp3ds::compile::check(None) {
++        let error = match recompile::working() {
+             Ok(compiler) => return Some(Toolchain::Ready(compiler)),
+             Err(error) => error,
+         };
 @@ -1136,6 +1416,10 @@ impl App {
          if let Some(game) = self.library.games.iter().find(|game| game.path == wanted.path) {
              let update = game.update.as_ref().map(|update| update.path.as_path());
@@ -9993,10 +10002,32 @@ index 76f13aa..3812d0f 100644
      fn pro_controllers_are_told_by_ids_or_name() {
          assert!(is_pro_controller(Some(NINTENDO), Some(PRO_CONTROLLER), "Wireless Gamepad"));
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
-index 6d8b6b7..ffc9b62 100644
+index 6d8b6b7..21c080a 100644
 --- a/crates/zakuro/src/recompile.rs
 +++ b/crates/zakuro/src/recompile.rs
-@@ -115,6 +115,11 @@ impl Job {
+@@ -10,6 +10,21 @@ use std::time::{Duration, Instant};
+ use recomp3ds::build::{self, Event};
+ use recomp3ds::compile::Compiler;
+ 
++/// the computer's own C compiler, when it can really make a library. clang on Windows runs w/o the headers and linker
++/// of Visual Studio, but then every file of the game would fail, after minutes of waiting
++pub fn working() -> Result<Compiler, String> {
++    let compiler = recomp3ds::compile::check(None)?;
++    let dir = std::env::temp_dir().join(format!("zakuro-compiler-{}", std::process::id()));
++    let made = std::fs::create_dir_all(&dir).map_err(|error| error.to_string()).and_then(|()| {
++        let code = "#include <stdint.h>\n#include <string.h>\n#include <math.h>\nint probe(uint8_t *to, float of) { memset(to, 0, 4); return (int)sqrtf(of); }\n";
++        std::fs::write(dir.join("probe.c"), code).map_err(|error| error.to_string())?;
++        let objects = recomp3ds::compile::objects(&compiler, &dir, &["probe.c".to_owned()], &|_, _| true, false)?;
++        recomp3ds::compile::shared(&compiler, &objects, &dir.join("probe.dll"))
++    });
++    let _ = std::fs::remove_dir_all(&dir);
++    made.map(|()| compiler.clone()).map_err(|error| format!("{} is there but can't make a library ({error})", compiler.describe()))
++}
++
+ /// the compiler a recompile uses, one that's there, or Zig, downloaded first into this tools folder
+ #[derive(Debug, Clone, PartialEq)]
+ pub enum Toolchain {
+@@ -115,6 +130,11 @@ impl Job {
                  let build = AssertUnwindSafe(|| recompile(&rom, update.as_deref(), program_id, &game, data_dir.as_deref(), compiler, &stop, &events));
                  std::panic::catch_unwind(build).unwrap_or_else(|_| Err("Zakuro hit a bug recompiling it, please report it".to_owned()))
              });
@@ -10008,7 +10039,7 @@ index 6d8b6b7..ffc9b62 100644
              if let Ok(mut state) = progress.lock() {
                  state.stage = match result {
                      Ok(_) => Stage::Done,
-@@ -150,6 +155,106 @@ impl Job {
+@@ -150,6 +170,111 @@ impl Job {
      }
  }
  
@@ -10074,7 +10105,7 @@ index 6d8b6b7..ffc9b62 100644
 +        let _ = std::fs::remove_file(stamp);
 +    }
 +    println!("progress 0 Getting ready to build");
-+    let compiler = match recomp3ds::compile::check(None) {
++    let compiler = match working() {
 +        Ok(compiler) => compiler,
 +        Err(error) => {
 +            // Zig in Zakuro's tools folder, the one its window offers, downloaded only when asked (--download-compiler)
@@ -10082,7 +10113,8 @@ index 6d8b6b7..ffc9b62 100644
 +            match crate::zig::installed(&tools) {
 +                Some(compiler) => compiler,
 +                None if download_compiler => {
-+                    let arrived = |fraction: f32| println!("progress {:.3} Downloading the Zig compiler", fraction * 0.05);
++                    let megabytes = crate::zig::download_size().unwrap_or(0) as f32 / 1e6;
++                    let arrived = |fraction: f32| println!("progress {:.3} Downloading the Zig compiler ({:.0} of {megabytes:.0} MB)", fraction * 0.05, fraction * megabytes);
 +                    crate::zig::download(&tools, &arrived, &AtomicBool::new(false))?
 +                }
 +                None => return Err(format!("{error}, or add --download-compiler to download Zig")),
@@ -10094,12 +10126,16 @@ index 6d8b6b7..ffc9b62 100644
 +        if let Event::Compiled { done, total } = event {
 +            if done % 50 == 0 || done == total {
 +                println!("compiled {done}/{total}");
-+                let fraction = Stage::Compiling { done, total }.fraction();
-+                println!("progress {fraction:.3} Compiling the game's code ({done} of {total})");
++            }
++            // after every file: on a small computer 50 of them take a quarter of an hour, and it looked stuck
++            let fraction = Stage::Compiling { done, total }.fraction();
++            println!("progress {fraction:.3} Compiling the game's code ({done} of {total})");
++            if done == total {
++                println!("progress 0.95 Linking, the last step (can take several minutes the first time)");
 +            }
 +        } else {
-+            if matches!(event, Event::Built { .. }) {
-+                println!("progress 0.95 Linking");
++            if matches!(event, Event::Generated { .. }) {
++                println!("progress 0.05 Compiling the game's code, the longest part");
 +            }
 +            println!("{event:?}");
 +        }
@@ -10115,7 +10151,7 @@ index 6d8b6b7..ffc9b62 100644
  /// recompiles the game at rom, its code and its modules the way its update and its mods in data_dir leave them when they change any
  #[allow(clippy::too_many_arguments)]
  fn recompile(
-@@ -273,6 +378,20 @@ mod tests {
+@@ -273,6 +398,20 @@ mod tests {
      use super::*;
      use zakuro_fs::romfs_build::{self, BuildFile};
  
@@ -10997,10 +11033,26 @@ index 0000000..6e98114
 +    }
 +}
 diff --git a/crates/zakuro/src/zig.rs b/crates/zakuro/src/zig.rs
-index 5199c13..b295b65 100644
+index 5199c13..96466e0 100644
 --- a/crates/zakuro/src/zig.rs
 +++ b/crates/zakuro/src/zig.rs
-@@ -70,7 +70,7 @@ enum Fetcher {
+@@ -14,6 +14,15 @@ const VERSION: &str = "0.17.0";
+ /// the list of mirrors the Zig project asks tools to download from, b4 ziglang.org itself
+ const MIRRORS: &str = "https://ziglang.org/download/community-mirrors.txt";
+ 
++/// how many of the mirrors are tried b4 ziglang.org
++const MIRRORS_TRIED: usize = 4;
++
++/// a download from a mirror slower than this for 20 seconds, in bytes a second, is given up for the next source.
++/// one server that answers and then crawls would keep a player waiting half an hour otherwise
++const MIRROR_SLOWEST: u32 = 200_000;
++/// ziglang.org comes last, so it's only given up when next to nothing arrives: the player's own line may be this slow
++const LAST_SLOWEST: u32 = 1_000;
++
+ /// a release's archive for one system, like ziglang.org/download/index.json gives it
+ struct Archive {
+     name: &'static str,
+@@ -70,7 +79,7 @@ enum Fetcher {
  impl Fetcher {
      fn find() -> Option<Fetcher> {
          let runs = |program: &str| {
@@ -11009,7 +11061,7 @@ index 5199c13..b295b65 100644
          };
          [Fetcher::Curl, Fetcher::Wget].into_iter().find(|fetcher| runs(fetcher.program()))
      }
-@@ -85,6 +85,7 @@ impl Fetcher {
+@@ -85,6 +94,7 @@ impl Fetcher {
      /// a command downloading url to path, or to its output w/o one, giving up after seconds
      fn command(self, url: &str, path: Option<&Path>, seconds: u32) -> Command {
          let mut command = Command::new(self.program());
@@ -11017,7 +11069,48 @@ index 5199c13..b295b65 100644
          match self {
              Fetcher::Curl => {
                  command.args(["-fL", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", &seconds.to_string()]);
-@@ -227,7 +228,7 @@ fn unpack(archive: &Path, tools: &Path) -> Result<(), String> {
+@@ -119,16 +129,16 @@ pub fn download(tools: &Path, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Re
+     let fetcher = Fetcher::find().ok_or("Zakuro downloads with curl or wget, and this computer has neither")?;
+     std::fs::create_dir_all(tools).map_err(|error| format!("could not create {}, {error}", tools.display()))?;
+     let partial = tools.join(format!("{}.part", archive.name));
+-    let mut sources = mirrors(fetcher);
+-    sources.push(format!("https://ziglang.org/download/{VERSION}"));
++    let mut sources: Vec<(String, u32)> = mirrors(fetcher).into_iter().take(MIRRORS_TRIED).map(|mirror| (mirror, MIRROR_SLOWEST)).collect();
++    sources.push((format!("https://ziglang.org/download/{VERSION}"), LAST_SLOWEST));
+     let mut last = String::new();
+-    for source in sources {
++    for (source, slowest) in sources {
+         if cancel.load(Ordering::Relaxed) {
+             break;
+         }
+         let url = format!("{}/{}", source.trim_end_matches('/'), archive.name);
+         log::info!("downloading Zig from {url}");
+-        match fetch(fetcher, &url, &partial, archive.size, progress, cancel).and_then(|()| verify(&partial, &archive)) {
++        match fetch(fetcher, &url, &partial, archive.size, slowest, progress, cancel).and_then(|()| verify(&partial, &archive)) {
+             Ok(()) => {
+                 let unpacked = unpack(&partial, tools);
+                 let _ = std::fs::remove_file(&partial);
+@@ -171,11 +181,15 @@ fn mirrors(fetcher: Fetcher) -> Vec<String> {
+     mirrors
+ }
+ 
+-/// downloads url to path, following how much of size arrived
+-fn fetch(fetcher: Fetcher, url: &str, path: &Path, size: u64, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<(), String> {
++/// downloads url to path, following how much of size arrived, giving up when it stays slower than slowest bytes a second
++fn fetch(fetcher: Fetcher, url: &str, path: &Path, size: u64, slowest: u32, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<(), String> {
+     let _ = std::fs::remove_file(path);
+-    let mut child = fetcher
+-        .command(url, Some(path), 1800)
++    // a slow line that keeps moving may take its time
++    let mut command = fetcher.command(url, Some(path), 7200);
++    if fetcher == Fetcher::Curl {
++        command.args(["--speed-time", "20", "--speed-limit", &slowest.to_string()]);
++    }
++    let mut child = command
+         .stdout(Stdio::null())
+         .stderr(Stdio::piped())
+         .spawn()
+@@ -227,7 +241,7 @@ fn unpack(archive: &Path, tools: &Path) -> Result<(), String> {
      let _ = std::fs::remove_dir_all(&staging);
      std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
      let xz = archive.to_string_lossy().ends_with(".tar.xz.part");
@@ -11026,7 +11119,7 @@ index 5199c13..b295b65 100644
          .arg(if xz { "-xJf" } else { "-xf" })
          .arg(archive)
          .arg("-C")
-@@ -295,3 +296,18 @@ mod tests {
+@@ -295,3 +309,18 @@ mod tests {
          std::fs::remove_file(path).unwrap();
      }
  }
